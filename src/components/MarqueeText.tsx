@@ -13,10 +13,12 @@ const PAUSE_MS = 1600;
  * `animatedStyle` (colour, size) is applied to the visible text; `measureStyle`
  * is the size the text has while it scrolls, used to measure it.
  */
-export default function MarqueeText({ text, style, animatedStyle, measureStyle, width, active }: {
+export default function MarqueeText({ text, style, animatedStyle, restStyle, measureStyle, width, active }: {
     text: string;
     style?: StyleProp<TextStyle>;
     animatedStyle?: any;
+    /** Only while the text stays still: the width it is cut to. */
+    restStyle?: any;
     measureStyle?: StyleProp<TextStyle>;
     width: number;
     active: boolean;
@@ -53,7 +55,7 @@ export default function MarqueeText({ text, style, animatedStyle, measureStyle, 
                     </Animated.View>
                 </View>
             ) : (
-                <Animated.Text style={[style, animatedStyle]} numberOfLines={1}>{text}</Animated.Text>
+                <Animated.Text style={[style, animatedStyle, restStyle]} numberOfLines={1}>{text}</Animated.Text>
             )}
         </View>
     );

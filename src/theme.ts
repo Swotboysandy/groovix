@@ -13,7 +13,7 @@ export const COLORS = {
     textSecondary: '#777777',
     textTags: '#64748bcc',
 
-    primary: '#fa2d48',
+    primary: '#FA2D48',
     primaryHover: '#ff5068',
     border: 'rgba(255,255,255,0.08)',
     borderActive: 'rgba(250, 45, 72, 0.25)',

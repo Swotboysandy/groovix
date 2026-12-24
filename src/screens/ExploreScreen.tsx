@@ -1,9 +1,10 @@
 // ExploreScreen + MoodGenrePlaylistsScreen, fed by YouTube
 // Music's "Moods & genres" catalogue.
 import React, { useCallback, useEffect, useState } from 'react';
-import { Image, RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
+import { FlatList, Image, RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
+import Button from '../components/Button';
 import { useTheme } from '../context/ThemeContext';
 import SkeletonPulse from '../components/SkeletonPulse';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
@@ -28,7 +29,7 @@ const artworkCache = new Map<string, string>();
 
 // MoodGenreSleeve: the mood's stripe colour, then its lead playlist's
 // cover washed in the same colour.
-function MoodGenreSleeve({ item, style }: { item: MoodGenre; style?: object }) {
+const MoodGenreSleeve = React.memo(function MoodGenreSleeve({ item, width }: { item: MoodGenre; width: number }) {
     const [art, setArt] = useState(artworkCache.get(item.params));
     useEffect(() => {
         if (art) return;
@@ -42,16 +43,14 @@ function MoodGenreSleeve({ item, style }: { item: MoodGenre; style?: object }) {
         return () => { live = false; };
     }, [art, item]);
     return (
-        <View style={[styles.sleeve, { backgroundColor: mix(item.color, 0, 0.12) }, style]}>
-            <View style={[styles.sleeveArt, { backgroundColor: mix(item.color, 0, 0.3) }]}>
-                {art ? <Image source={{ uri: art }} style={StyleSheet.absoluteFill} /> : null}
-                {/* Approximates duotone colour matrix with a tinted wash. */}
-                <View style={[StyleSheet.absoluteFill, { backgroundColor: mix(item.color, 0, 0.3), opacity: 0.72 }]} />
-            </View>
-            <Text style={[GX_TYPE.titleMedium, styles.sleeveTitle, { fontSize: 22 }]} numberOfLines={2}>{item.title}</Text>
+        <View style={[styles.sleeve, { width, height: width / MOOD_CARD_ASPECT, backgroundColor: mix(item.color, 0, 0.32) }]}>
+            <View style={[styles.sleeveArt, { backgroundColor: mix(item.color, 0, 0.48) }]} />
+            {/* A faint cover over the mood's colour: the same wash with one layer fewer. */}
+            {art ? <Image source={{ uri: art }} style={[styles.sleeveArt, styles.sleeveCover]} /> : null}
+            <Text style={[GX_TYPE.titleMedium, styles.sleeveTitle, { fontSize: 22, lineHeight: 27 }]} numberOfLines={2}>{item.title}</Text>
         </View>
     );
-}
+});
 
 export default function ExploreScreen({ navigation }: any) {
     const { colors, theme } = useTheme();
@@ -77,19 +76,39 @@ export default function ExploreScreen({ navigation }: any) {
 
     return (
         <SafeAreaView style={[styles.root, { backgroundColor: c.background }]} edges={['top']}>
-            <ScrollView
+            {/* A list, so only the moods near the screen are drawn and fetch their artwork. */}
+            <FlatList
+                key={columns}
+                data={moods}
+                numColumns={columns}
+                keyExtractor={item => item.params}
+                renderItem={({ item }) => (
+                    <TouchableOpacity
+                        activeOpacity={0.85}
+                        onPress={() => navigation.navigate('MoodGenre', { mood: item })}
+                        accessibilityRole="button"
+                        accessibilityLabel={item.title}
+                    >
+                        <MoodGenreSleeve item={item} width={cardWidth} />
+                    </TouchableOpacity>
+                )}
+                columnWrapperStyle={styles.column}
+                initialNumToRender={6}
+                maxToRenderPerBatch={3}
+                windowSize={3}
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={styles.content}
                 refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={c.onBackground} />}
-            >
-                <GlassHeader />
-                <Text style={[GX_TYPE.displayLarge, styles.title, { color: c.onBackground }]}>Explore</Text>
-                {failed && moods.length === 0 ? (
+                ListHeaderComponent={<>
+                    <GlassHeader />
+                    <Text style={[GX_TYPE.displayLarge, styles.title, { color: c.onBackground }]}>Explore</Text>
+                </>}
+                ListEmptyComponent={failed ? (
                     <View style={styles.message}>
                         <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]}>Couldn't load moods and genres</Text>
-                        <TouchableOpacity onPress={load} accessibilityRole="button"><Text style={[GX_TYPE.titleMedium, styles.retry, { color: c.onBackground }]}>Retry</Text></TouchableOpacity>
+                        <Button label="Retry" icon="refresh" variant="secondary" size="medium" onPress={load} style={styles.retry} />
                     </View>
-                ) : moods.length === 0 ? (
+                ) : (
                     <SkeletonPulse>
                         <View style={styles.grid}>
                             {Array.from({ length: 10 }, (_, i) => (
@@ -97,22 +116,8 @@ export default function ExploreScreen({ navigation }: any) {
                             ))}
                         </View>
                     </SkeletonPulse>
-                ) : (
-                    <View style={styles.grid}>
-                        {moods.map(item => (
-                            <TouchableOpacity
-                                key={item.params}
-                                activeOpacity={0.85}
-                                onPress={() => navigation.navigate('MoodGenre', { mood: item })}
-                                accessibilityRole="button"
-                                accessibilityLabel={item.title}
-                            >
-                                <MoodGenreSleeve item={item} style={{ width: cardWidth, height: cardWidth / MOOD_CARD_ASPECT }} />
-                            </TouchableOpacity>
-                        ))}
-                    </View>
                 )}
-            </ScrollView>
+            />
         </SafeAreaView>
     );
 }
@@ -137,7 +142,7 @@ export function MoodGenrePlaylistsScreen({ navigation, route }: any) {
     useEffect(() => { void load(); }, [load]);
 
     // "Playlist • YouTube Music" reads "playlist • YouTube Music" in Groovix.
-    const subtitle = (text: string) => (text ? text.charAt(0).toLowerCase() + text.slice(1) : '');
+    const subtitle = (text: string) => (text ? text.charAt(0).toUpperCase() + text.slice(1) : '');
 
     return (
         <SafeAreaView style={[styles.root, { backgroundColor: c.background }]} edges={['top']}>
@@ -158,7 +163,7 @@ export function MoodGenrePlaylistsScreen({ navigation, route }: any) {
                 ) : state === 'error' ? (
                     <View style={styles.message}>
                         <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]}>Couldn't load {mood.title}</Text>
-                        <TouchableOpacity onPress={load} accessibilityRole="button"><Text style={[GX_TYPE.titleMedium, styles.retry, { color: c.onBackground }]}>Retry</Text></TouchableOpacity>
+                        <Button label="Retry" icon="refresh" variant="secondary" size="medium" onPress={load} style={styles.retry} />
                     </View>
                 ) : shelves.map(shelf => (
                     <View key={shelf.title} style={styles.shelf}>
@@ -191,11 +196,12 @@ const styles = StyleSheet.create({
     content: { paddingBottom: 160 },
     title: { paddingHorizontal: PAGE_GUTTER, paddingTop: 6, paddingBottom: 14 },
     grid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: PAGE_GUTTER, gap: MOOD_SPACING },
-    sleeve: { borderRadius: 18, overflow: 'hidden' },
-    sleeveArt: { position: 'absolute', top: 0, bottom: 0, right: 0, width: `${(1 - MOOD_STRIPE_FRACTION) * 100}%`, overflow: 'hidden' },
+    column: { paddingHorizontal: PAGE_GUTTER, gap: MOOD_SPACING, marginBottom: MOOD_SPACING },
+    sleeve: { borderRadius: 18 },
+    sleeveArt: { position: 'absolute', top: 0, bottom: 0, right: 0, width: `${(1 - MOOD_STRIPE_FRACTION) * 100}%`, borderRadius: 18 },
+    sleeveCover: { opacity: 0.28 },
     sleeveTitle: {
         color: '#FFFFFF', fontFamily: 'SFProDisplay-Bold', paddingHorizontal: 14, paddingVertical: 12,
-        textShadowColor: 'rgba(0,0,0,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 6,
     },
     detailTitle: { paddingHorizontal: PAGE_GUTTER, paddingVertical: 8 },
     shelf: { paddingBottom: 26 },

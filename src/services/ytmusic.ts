@@ -70,12 +70,14 @@ export function artistFromSubtitle(subtitle: string): string {
 
 function songFromListItem(renderer: any): YtSong | null {
     const videoId = renderer?.playlistItemData?.videoId
-        ?? renderer?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+        ?? renderer?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId
+        ?? renderer?.navigationEndpoint?.watchEndpoint?.videoId;
     const columns = (renderer?.flexColumns ?? []).map((column: any) => column?.musicResponsiveListItemFlexColumnRenderer?.text);
-    const title = runsText(columns[0]);
+    const title = runsText(columns[0] ?? renderer?.title);
     if (!videoId || !title) return null;
-    const second = columns[1]?.runs ?? [];
-    const byline = runsText(columns[1]);
+    const subtitle = columns[1] ?? renderer?.subtitle;
+    const second = subtitle?.runs ?? [];
+    const byline = runsText(subtitle);
     // Artist runs are the ones that link to a channel; fall back to the text.
     const artistRuns = second.filter((run: any) => run?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === 'MUSIC_PAGE_TYPE_ARTIST');
     const albumRun = second.find((run: any) => run?.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType === 'MUSIC_PAGE_TYPE_ALBUM');
@@ -86,7 +88,7 @@ function songFromListItem(renderer: any): YtSong | null {
     const parts = byline.split(' • ').map(part => part.trim()).filter(Boolean);
     const textAlbum = parts.length >= 3 && /^\d+(:\d+)+$/.test(parts[parts.length - 1]) && !/^(song|video|single|ep)$/i.test(parts[parts.length - 2])
         ? parts[parts.length - 2] : undefined;
-    return { videoId, title, artist, album: albumRun?.text ?? textAlbum, artistBrowseId: artistRuns[0]?.navigationEndpoint?.browseEndpoint?.browseId, albumBrowseId: albumRun?.navigationEndpoint?.browseEndpoint?.browseId, durationSec: parseDuration(durationText) ?? parseDuration(runsText(renderer?.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text)), thumbnail: bestThumbnail(renderer?.thumbnail) };
+    return { videoId, title, artist, album: albumRun?.text ?? textAlbum, artistBrowseId: artistRuns[0]?.navigationEndpoint?.browseEndpoint?.browseId, albumBrowseId: albumRun?.navigationEndpoint?.browseEndpoint?.browseId, durationSec: parseDuration(durationText) ?? parseDuration(runsText(renderer?.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text)), thumbnail: bestThumbnail(renderer?.thumbnail ?? renderer?.thumbnailRenderer) };
 }
 
 function albumFromTwoRow(renderer: any): YtAlbum | null {
@@ -143,6 +145,8 @@ function parseWatchQueue(response: any): YtSong[] {
             title: runsText(video.title),
             artist: artistRuns.length ? artistRuns.map((run: any) => run.text).join(', ') : artistFromSubtitle(runsText(video.longBylineText)),
             album: albumRun?.text,
+            artistBrowseId: artistRuns[0]?.navigationEndpoint?.browseEndpoint?.browseId,
+            albumBrowseId: albumRun?.navigationEndpoint?.browseEndpoint?.browseId,
             durationSec: parseDuration(runsText(video.lengthText)),
             thumbnail: bestThumbnail(video.thumbnail),
         });
@@ -175,7 +179,7 @@ export const SEARCH_FILTERS: Record<SearchCategory, string | null> = {
     artists: 'EgWKAQIgAWoKEAkQChAFEAMQBA==',
     playlists: 'EgWKAQIoAWoKEAkQChAFEAMQBA==',
 };
-export type MusicSearchPage = CatalogSearchResult & { continuation: string | null; topBrowse?: Album | Artist | Playlist };
+export type MusicSearchPage = CatalogSearchResult & { continuation: string | null; topBrowse?: Album | Artist | Playlist; /** The best answer, when it is an official music video. */ topVideo?: Track };
 
 function browseSearchItem(renderer: any): { kind: 'albums' | 'artists' | 'playlists'; item: Album | Artist | Playlist } | null {
     const titleNode = renderer?.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text ?? renderer?.title;
@@ -244,10 +248,15 @@ export function parseMusicSearch(response: any): MusicSearchPage {
                     const videoId = endpoint?.watchEndpoint?.videoId
                         ?? card.buttons?.map((button: any) => button?.buttonRenderer?.command?.watchEndpoint?.videoId).find(Boolean)
                         ?? card.thumbnailOverlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
-                    add({ ...card, navigationEndpoint: endpoint,
+                    const row = { ...card, navigationEndpoint: endpoint,
                         playlistItemData: { videoId },
                         flexColumns: [card.title, card.subtitle].map(text => ({ musicResponsiveListItemFlexColumnRenderer: { text } })),
-                    });
+                    };
+                    if (endpoint?.watchEndpoint?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType === 'MUSIC_VIDEO_TYPE_OMV') {
+                        // Its byline ends in a view count, not an album.
+                        const video = songFromListItem(row);
+                        if (video) page.topVideo = youtubeTrack({ ...video, album: undefined });
+                    } else add(row);
                 }
                 // Songs inside an artist's card often come without an artist
                 // line; they are that artist's songs.
@@ -297,19 +306,6 @@ export function youtubeBrowseParams(item: Album | Artist | Playlist): Record<str
         browseId: item.ytBrowseId, title: item.title, subtitle: ('creatorName' in item ? item.creatorName : '') ?? '', thumbnail: item.cover,
     } };
     return { ytAlbumId: item.ytBrowseId, albumData: item };
-}
-
-/** The first song hit for [query] — how a TIDAL seed finds its YouTube id. */
-export async function searchSong(query: string): Promise<YtSong | null> {
-    const response = await post('search', { query, params: decodeURIComponent(SONGS_FILTER) });
-    const sections = response?.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer?.contents ?? [];
-    for (const section of sections) {
-        for (const item of section?.musicShelfRenderer?.contents ?? []) {
-            const song = songFromListItem(item.musicResponsiveListItemRenderer);
-            if (song) return song;
-        }
-    }
-    return null;
 }
 
 /** Depth-first collection of a named renderer, preserving document order. */
@@ -552,6 +548,7 @@ export function resolveYouTubeTrack(track: Track): Promise<Track | null> {
         // The stream server matches by title, artist and length; the older
         // catalogue match stays as the fallback.
         pending = API.resolveQobuz({ title: track.title, artist: track.artist?.name || '', durationSec: track.duration || undefined, album: track.album?.title || undefined })
+            .catch(() => null)
             .then(found => found ?? catalogueMatch(track));
         qobuzMatches.set(key, pending);
         pending.then(found => { if (!found) qobuzMatches.delete(key); }, () => qobuzMatches.delete(key));
@@ -592,7 +589,7 @@ export function matchTrack(song: YtSong): Promise<Track | null> {
                 ?? null;
         })();
         trackMatches.set(song.videoId, pending);
-        pending.catch(() => trackMatches.delete(song.videoId));
+        pending.then(found => { if (!found) trackMatches.delete(song.videoId); }, () => trackMatches.delete(song.videoId));
     }
     return pending;
 }
@@ -617,14 +614,14 @@ export function seedVideoId(track: Track): Promise<string | null> {
     if (track.ytVideoId) return Promise.resolve(track.ytVideoId);
     let pending = seedIds.get(track.id);
     if (!pending) {
-        pending = searchSong(`${track.title} ${track.artist?.name || ''}`.trim()).then(song => {
-            if (!song) return null;
-            // The hit must be this recording; a cover would seed the wrong station.
-            const same = looseSameRecording({ title: song.title, artist: song.artist, duration: song.durationSec }, track);
-            return same ? song.videoId : null;
+        const source = { title: track.title, artist: track.artist?.name || '', duration: track.duration, album: track.album?.title };
+        pending = searchSongs(`${source.title} ${source.artist}`).then(({ tracks }) => {
+            const song = bestRecording(source, tracks)
+                ?? tracks.find(candidate => source.duration && candidate.duration && looseSameRecording(source, candidate));
+            return song?.ytVideoId ?? null;
         });
         seedIds.set(track.id, pending);
-        pending.catch(() => seedIds.delete(track.id));
+        pending.then(found => { if (!found) seedIds.delete(track.id); }, () => seedIds.delete(track.id));
     }
     return pending;
 }

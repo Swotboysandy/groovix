@@ -1,27 +1,27 @@
-// Listen Together landing (PartyLanding, the create and
-// join sheets, GlowingAvatar and PartyCodeField) onto Groovix's Jam rooms.
+// Where a Jam starts: create one or join with a code.
 import React, { useEffect, useRef, useState } from 'react';
 import {
     View, Text, TextInput, StyleSheet, Animated, Easing, Image,
-    ScrollView, KeyboardAvoidingView, Share, ActivityIndicator, TouchableOpacity,
+    ScrollView, KeyboardAvoidingView, Share, TouchableOpacity,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { useJam } from '../context/JamContext';
 import { APP_VERSION } from '../services/updater';
+import Button from '../components/Button';
 import { useAppDialog } from '../context/DialogContext';
 import { useTheme } from '../context/ThemeContext';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
 import { createJamInviteLink } from '../services/jamLinks';
 import { getUserProfile } from '../store/userProfile';
 import DraggableBottomSheet from '../components/DraggableBottomSheet';
-import { ACCENT_RED, GX_DARK, GX_LIGHT, GX_TYPE, type GXColors } from '../theme/groovix';
+import { ACCENT_RED, GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, type GXColors } from '../theme/groovix';
 
 /** Groovix room codes are five characters. */
 const CODE_LENGTH = 5;
 
-// GlowingAvatar: a breathing glow behind the listener's photo.
-function GlowingAvatar({ uri, c, size = 104 }: { uri?: string; c: GXColors; size?: number }) {
+/** The listener's photo inside slow rings. The rings are drawn once and only scaled. */
+function BroadcastAvatar({ uri, c, size = 104 }: { uri?: string; c: GXColors; size?: number }) {
     const breathe = useRef(new Animated.Value(0)).current;
     useEffect(() => {
         const loop = Animated.loop(Animated.sequence([
@@ -31,26 +31,19 @@ function GlowingAvatar({ uri, c, size = 104 }: { uri?: string; c: GXColors; size
         loop.start();
         return () => loop.stop();
     }, [breathe]);
-    const glow = size * 2.5;
+    const full = size + 108;
     return (
-        <View style={{ width: glow, height: glow, alignItems: 'center', justifyContent: 'center' }}>
-            {/* Soft white halo: stacked faint discs read as a radial falloff. */}
-            {Array.from({ length: 18 }, (_, i) => 1 - i * 0.032).map((scale, index) => (
-                <Animated.View
-                    key={index}
-                    style={{
-                        position: 'absolute', width: glow * scale, height: glow * scale, borderRadius: glow,
-                        backgroundColor: '#FFFFFF',
-                        opacity: breathe.interpolate({ inputRange: [0, 1], outputRange: [0.012, 0.018] }),
-                        transform: [{ scale: breathe.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1.04] }) }],
-                    }}
-                />
-            ))}
+        <View style={{ width: full, height: full, alignItems: 'center', justifyContent: 'center' }}>
+            <Animated.View renderToHardwareTextureAndroid style={[StyleSheet.absoluteFill, styles.rings, { transform: [{ scale: breathe.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1.02] }) }] }]}>
+                {[0, 36, 72].map((inset, index) => (
+                    <View key={inset} style={{ position: 'absolute', width: full - inset, height: full - inset, borderRadius: full, backgroundColor: ACCENT_RED, opacity: 0.07 + index * 0.05 }} />
+                ))}
+            </Animated.View>
             {uri ? (
-                <Image source={{ uri }} style={[styles.avatar, { width: size, height: size, borderRadius: size / 2 }]} />
+                <Image source={{ uri }} style={{ width: size, height: size, borderRadius: size / 2 }} />
             ) : (
                 <View style={[styles.avatar, { width: size, height: size, borderRadius: size / 2, backgroundColor: c.surfaceVariant }]}>
-                    <Ionicons name="person" size={size * 0.45} color={c.onSurfaceVariant} />
+                    <Ionicons name="person" size={size * 0.45} color={c.onBackground} />
                 </View>
             )}
         </View>
@@ -84,23 +77,6 @@ function PartyCodeField({ code, onChange, onSubmit, c }: { code: string; onChang
                 style={styles.hiddenInput}
                 caretHidden
             />
-        </TouchableOpacity>
-    );
-}
-
-function PillButton({ label, onPress, loading, c, primary = true, disabled = false }: { label: string; onPress: () => void; loading?: boolean; c: GXColors; primary?: boolean; disabled?: boolean }) {
-    return (
-        <TouchableOpacity
-            onPress={onPress}
-            disabled={loading || disabled}
-            activeOpacity={0.85}
-            style={[styles.pill, { backgroundColor: primary ? c.primary : 'transparent', opacity: disabled ? 0.4 : 1 }]}
-            accessibilityRole="button"
-            accessibilityLabel={label}
-        >
-            {loading ? <ActivityIndicator color={primary ? c.onPrimary : c.onBackground} /> : (
-                <Text style={[GX_TYPE.titleMedium, { color: primary ? c.onPrimary : c.onSurfaceVariant }]}>{label}</Text>
-            )}
         </TouchableOpacity>
     );
 }
@@ -141,9 +117,9 @@ export default function JamScreen({ inviteCode }: { inviteCode?: string }) {
             const roomCode = await createRoom(trimmed);
             // JamTab swaps to the room view automatically once `room` is set.
             const link = createJamInviteLink(roomCode);
-            Share.share({ message: `Listen with me on Groovix — party code ${roomCode}\n${link}` });
+            Share.share({ message: `Listen with me on Groovix. Jam code ${roomCode}\n${link}` });
         } catch {
-            showDialog({ title: 'Could not create party', message: 'Please try again.', icon: 'cloud-offline-outline' });
+            showDialog({ title: 'Could not start the Jam', message: 'Please try again.', icon: 'cloud-offline-outline' });
         } finally {
             setLoading(false);
         }
@@ -152,13 +128,13 @@ export default function JamScreen({ inviteCode }: { inviteCode?: string }) {
     const handleJoin = async () => {
         const trimmed = name.trim();
         if (!trimmed) { showDialog({ title: 'Enter your name', icon: 'person-outline' }); return; }
-        if (!code.trim()) { showDialog({ title: 'Enter a party code', icon: 'keypad-outline' }); return; }
+        if (!code.trim()) { showDialog({ title: 'Enter a Jam code', icon: 'keypad-outline' }); return; }
         setLoading(true);
         try {
             const ok = await joinRoom(code.trim(), trimmed);
-            if (!ok) { showDialog({ title: 'Party not found', message: 'Check the code and try again.', icon: 'search-outline' }); return; }
+            if (!ok) { showDialog({ title: 'Jam not found', message: 'Check the code and try again.', icon: 'search-outline' }); return; }
         } catch {
-            showDialog({ title: 'Could not join party', message: 'Please try again.', icon: 'cloud-offline-outline' });
+            showDialog({ title: 'Could not join the Jam', message: 'Please try again.', icon: 'cloud-offline-outline' });
         } finally {
             setLoading(false);
         }
@@ -169,7 +145,7 @@ export default function JamScreen({ inviteCode }: { inviteCode?: string }) {
             <Ionicons name="person-circle-outline" size={22} color={c.onSurfaceVariant} />
             <TextInput
                 style={[GX_TYPE.bodyLarge, styles.nameInput, { color: c.onBackground }]}
-                placeholder="Nickname for this party"
+                placeholder="Your name in the Jam"
                 placeholderTextColor={c.onSurfaceVariant}
                 value={name}
                 onChangeText={setName}
@@ -181,52 +157,52 @@ export default function JamScreen({ inviteCode }: { inviteCode?: string }) {
     return (
         <KeyboardAvoidingView style={{ flex: 1, backgroundColor: c.background }} behavior="padding">
             <ScrollView contentContainerStyle={[styles.container, { paddingTop: insets.top + 8 }]} keyboardShouldPersistTaps="handled">
-                <Text style={[GX_TYPE.displayLarge, styles.pageTitle, { color: c.onBackground }]}>Listen together</Text>
+                <Text style={[GX_TYPE.displayLarge, styles.pageTitle, { color: c.onBackground }]}>Jam</Text>
 
-                {/* PartyLanding */}
                 <View style={styles.landing}>
-                    <GlowingAvatar uri={avatar} c={c} />
-                    <Text style={[GX_TYPE.headlineMedium, styles.landingTitle, { color: c.onBackground }]}>Start a party</Text>
+                    <BroadcastAvatar uri={avatar} c={c} />
+                    <Text style={[GX_TYPE.headlineMedium, styles.landingTitle, { color: c.onBackground }]}>Listen together</Text>
                     <Text style={[GX_TYPE.bodyLarge, styles.landingSubtitle, { color: c.onSurfaceVariant }]}>
-                        Because music sounds better together. Invite friends to listen and add songs in real time, wherever they are.
+                        Everyone hears the same song at the same time. Anyone can add songs and vote on what plays next.
                     </Text>
-                    <PillButton label="Create a party" onPress={() => setSheet('create')} c={c} />
-                    <PillButton label="Join existing" onPress={() => setSheet('join')} c={c} primary={false} />
+                    <Button label="Start a Jam" onPress={() => setSheet('create')} style={styles.pill} />
+                    <Button label="Join with a code" variant="secondary" onPress={() => setSheet('join')} style={styles.pill} />
                 </View>
 
-                <Text style={[GX_TYPE.labelMedium, styles.version, { color: c.onSurfaceVariant }]}>Everyone needs the same Groovix version · v{APP_VERSION}</Text>
+                <Text style={[GX_TYPE.labelMedium, styles.version, { color: c.onSurfaceVariant }]}>Everyone needs Groovix v{APP_VERSION}</Text>
             </ScrollView>
 
-            <DraggableBottomSheet visible={sheet === 'create'} onClose={() => setSheet(null)} sheetStyle={[styles.sheet, { backgroundColor: c.background }]} backdropLabel="Close create party">
-                <Text style={[GX_TYPE.titleLarge, styles.sheetTitle, { color: c.onBackground }]}>Create a party</Text>
-                <Text style={[GX_TYPE.bodyMedium, styles.sheetSubtitle, { color: c.onSurfaceVariant }]}>Pick how you'll show up. You get a code to share with friends.</Text>
+            <DraggableBottomSheet visible={sheet === 'create'} onClose={() => setSheet(null)} sheetStyle={[styles.sheet, { backgroundColor: c.background }]} backdropLabel="Close start a Jam">
+                <Text style={[GX_TYPE.titleLarge, styles.sheetTitle, { color: c.onBackground }]}>Start a Jam</Text>
+                <Text style={[GX_TYPE.bodyMedium, styles.sheetSubtitle, { color: c.onSurfaceVariant }]}>Pick the name friends will see. You get a code to share.</Text>
                 {nameField}
                 <View style={styles.sheetGap} />
-                <PillButton label={loading ? 'Creating…' : 'Create a party'} onPress={handleCreate} loading={loading} c={c} disabled={!name.trim()} />
+                <Button label="Start a Jam" onPress={handleCreate} loading={loading} disabled={!name.trim()} />
             </DraggableBottomSheet>
 
-            <DraggableBottomSheet visible={sheet === 'join'} onClose={() => setSheet(null)} sheetStyle={[styles.sheet, { backgroundColor: c.background }]} backdropLabel="Close join party">
-                <Text style={[GX_TYPE.titleLarge, styles.sheetTitle, { color: c.onBackground }]}>Join a party</Text>
-                <Text style={[GX_TYPE.bodyMedium, styles.sheetSubtitle, { color: c.onSurfaceVariant }]}>Enter the party code a friend shared.</Text>
+            <DraggableBottomSheet visible={sheet === 'join'} onClose={() => setSheet(null)} sheetStyle={[styles.sheet, { backgroundColor: c.background }]} backdropLabel="Close join a Jam">
+                <Text style={[GX_TYPE.titleLarge, styles.sheetTitle, { color: c.onBackground }]}>Join a Jam</Text>
+                <Text style={[GX_TYPE.bodyMedium, styles.sheetSubtitle, { color: c.onSurfaceVariant }]}>Enter the code your friend shared.</Text>
                 <PartyCodeField code={code} onChange={setCode} onSubmit={handleJoin} c={c} />
                 <View style={styles.sheetGap} />
                 {nameField}
                 <View style={styles.sheetGap} />
-                <PillButton label={loading ? 'Joining…' : 'Join'} onPress={handleJoin} loading={loading} c={c} disabled={code.length < CODE_LENGTH || !name.trim()} />
+                <Button label="Join" onPress={handleJoin} loading={loading} disabled={code.length < CODE_LENGTH || !name.trim()} />
             </DraggableBottomSheet>
         </KeyboardAvoidingView>
     );
 }
 
 const styles = StyleSheet.create({
-    container: { paddingBottom: 140 },
-    pageTitle: { paddingHorizontal: 20, paddingTop: 8 },
-    landing: { alignItems: 'center', paddingHorizontal: 28, paddingTop: 28 },
+    container: { paddingBottom: 190 },
+    pageTitle: { paddingHorizontal: PAGE_GUTTER, paddingTop: 8 },
+    landing: { alignItems: 'center', paddingHorizontal: PAGE_GUTTER, paddingTop: 20 },
+    rings: { alignItems: 'center', justifyContent: 'center' },
     avatar: { alignItems: 'center', justifyContent: 'center' },
-    landingTitle: { fontFamily: 'SFProDisplay-Bold', fontSize: 30, textAlign: 'center', marginTop: 20 },
-    landingSubtitle: { textAlign: 'center', marginTop: 8, marginBottom: 28 },
-    pill: { height: 52, borderRadius: 26, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', marginBottom: 6 },
-    version: { textAlign: 'center', marginTop: 28 },
+    landingTitle: { fontFamily: 'SFProDisplay-Bold', fontSize: 30, lineHeight: 37, textAlign: 'center', marginTop: 20 },
+    landingSubtitle: { textAlign: 'center', marginTop: 8, marginBottom: 24, paddingHorizontal: 16 },
+    pill: { alignSelf: 'stretch', marginBottom: 10 },
+    version: { textAlign: 'center', marginTop: 8 },
     sheet: { paddingHorizontal: 20, paddingBottom: 28 },
     sheetTitle: { marginTop: 4 },
     sheetSubtitle: { marginTop: 4, marginBottom: 18 },

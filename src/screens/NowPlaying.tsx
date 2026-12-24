@@ -19,6 +19,7 @@ import SkeletonPulse from '../components/SkeletonPulse';
 import { API, LyricLine } from '../api';
 import { COLORS } from '../theme';
 import { usePlayer, StreamQuality, formatVerifiedQuality } from '../context/PlayerContext';
+import { usePlaybackTime } from '../services/playbackClock';
 import { useAppDialog } from '../context/DialogContext';
 import { downloadTrackForOffline } from '../services/downloads';
 import { getPrefs } from '../store/preferences';
@@ -46,10 +47,11 @@ const formatTime = (secs: number) => {
 
 export default function NowPlayingScreen({ route, navigation }: any) {
     const {
-        currentTrack, isPlaying, isBuffering, currentTime, duration,
+        currentTrack, isPlaying, isBuffering, duration,
         volume, quality, togglePlayPause, seek, setVolume, setQuality, playTrack,
         verifiedFormat, lucidaProgress, usingFallback,
     } = usePlayer();
+    const currentTime = usePlaybackTime();
     const { showDialog } = useAppDialog();
 
     const routeTrack = route?.params?.track;
@@ -406,7 +408,7 @@ export default function NowPlayingScreen({ route, navigation }: any) {
                         {/* Footer */}
                         <View style={styles.footer}>
                             <TouchableScale onPress={toggleLyrics} style={styles.footerBtn}>
-                                <MaterialIcons name="lyrics" size={22} color={showLyrics ? '#fa2d48' : 'rgba(255,255,255,0.6)'} />
+                                <MaterialIcons name="lyrics" size={22} color={showLyrics ? '#FA2D48' : 'rgba(255,255,255,0.6)'} />
                             </TouchableScale>
                             <TouchableScale onPress={handleDownload} style={styles.footerBtn} disabled={isDownloading}>
                                 {isDownloading ? (
@@ -548,7 +550,7 @@ export default function NowPlayingScreen({ route, navigation }: any) {
                                             {available ? opt.desc : 'Not available'}
                                         </Text>
                                     </View>
-                                    {isSelected && <Ionicons name="checkmark-circle" size={22} color="#fa2d48" />}
+                                    {isSelected && <Ionicons name="checkmark-circle" size={22} color="#FA2D48" />}
                                 </TouchableOpacity>
                             );
                         })}

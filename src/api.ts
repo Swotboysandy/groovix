@@ -45,6 +45,25 @@ async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = API
     }
 }
 
+/** While the stream server sleeps or starts it answers with a web page (or not at all): skip it briefly. */
+const HIFI_REST_MS = 60_000;
+let hifiRestUntil = 0;
+async function hifiFetch(url: string, timeoutMs = API_TIMEOUT_MS, lastTry = false): Promise<Response> {
+    if (Date.now() < hifiRestUntil) throw new Error('Stream server is resting');
+    let res: Response;
+    try {
+        res = await fetchWithTimeout(url, undefined, timeoutMs);
+    } catch (error) {
+        if (lastTry) hifiRestUntil = Date.now() + HIFI_REST_MS;
+        throw error;
+    }
+    if (/text\/html/i.test(res.headers?.get?.('content-type') || '')) {
+        hifiRestUntil = Date.now() + HIFI_REST_MS;
+        throw new Error('Stream server is starting');
+    }
+    return res;
+}
+
 // Catalogue hosts, tried in order: the hifi server first, Monochrome as backup.
 const CATALOG_URLS = [HIFI_API_URL, MONOCHROME_URL].filter(Boolean);
 
@@ -374,6 +393,13 @@ export function parseTTMLString(ttml: string): LyricLine[] {
     return parseTTML(ttml);
 }
 
+/** Some lyric files open with Chinese credit lines ("作曲：…" = composed by); they are not lyrics. */
+const LYRIC_CREDIT = /^\s*(作词|作詞|作曲|编曲|編曲|演唱|制作人|製作人|原唱|歌手|词|曲|混音|录音|母带|监制|出品|发行)\s*[:：]/;
+
+export function isLyricCredit(text: string): boolean {
+    return LYRIC_CREDIT.test(text);
+}
+
 function parseLRC(lrc: string): LyricLine[] {
     const lines = lrc.split('\n');
     const result: LyricLine[] = [];
@@ -386,7 +412,7 @@ function parseLRC(lrc: string): LyricLine[] {
             const ms = match[3].length === 2 ? parseInt(match[3], 10) * 10 : parseInt(match[3], 10);
             const time = minutes * 60 + seconds + ms / 1000;
             const text = match[4].trim();
-            if (text) result.push({ time, text });
+            if (text && !isLyricCredit(text)) result.push({ time, text });
         }
     }
     return result.sort((a, b) => a.time - b.time);
@@ -1044,8 +1070,8 @@ export const API = {
             const tier = QOBUZ_QUALITY[normalizeAppQuality(quality)] ?? '6';
             const streamUrl = `${HIFI_API_URL}/tracks/${encodeURIComponent(track.providerId || String(track.id))}/file-url?format_id=${tier}`;
             // The free server is sometimes slow to answer: one retry before giving up.
-            let res = await fetchWithTimeout(streamUrl).catch(() => null);
-            if (!res || !res.ok) res = await fetchWithTimeout(streamUrl, undefined, 20000);
+            let res = await hifiFetch(streamUrl).catch(() => null);
+            if (!res || !res.ok) res = await hifiFetch(streamUrl, 20000, true);
             if (!res.ok) throw new Error(`Qobuz stream ${res.status}`);
             const data = objectRecord(await res.json());
             if (typeof data.url !== 'string' || !data.url) throw new Error('Qobuz stream had no URL');
@@ -1088,7 +1114,8 @@ export const API = {
         // A hifi-api host: /track returns either a direct URL or a DASH manifest.
         const viaHifi = async (base: string): Promise<StreamData | null> => {
             try {
-            const res = await fetchWithTimeout(`${base}/track/?id=${trackId}&quality=${requested}`);
+            const link = `${base}/track/?id=${trackId}&quality=${requested}`;
+            const res = await (base === HIFI_API_URL ? hifiFetch(link) : fetchWithTimeout(link));
                 if (!res.ok) return null;
                 const data = await res.json();
                 const container = data?.data ?? data;
@@ -1203,14 +1230,14 @@ export const API = {
         } : null;
         try {
             const query = `${source.title.replace(/\s*\([^)]*\)/g, '')} ${source.artist.split(',')[0]}`.trim();
-            const res = await fetchWithTimeout(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=15`, undefined, timeoutMs);
+            const res = await hifiFetch(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=15`, timeoutMs, timeoutMs >= 20000);
             const found: Track[] = res.ok ? ((objectRecord(await res.json()).tracks as any)?.items as any[] ?? []).map(toTrack).filter((t: Track | null): t is Track => Boolean(t)) : [];
             const best = bestRecording({ title: source.title, artist: source.artist, duration: source.durationSec, album: source.album }, found)
                 ?? found.find(t => looseSameRecording({ title: source.title, artist: source.artist, duration: source.durationSec }, t, 3));
             if (best) return best;
             const params = new URLSearchParams({ title: source.title, artist: source.artist.split(',')[0] });
             if (source.durationSec) params.set('durationMs', String(Math.round(source.durationSec * 1000)));
-            const r = await fetchWithTimeout(`${HIFI_API_URL}/resolve?${params}`, undefined, timeoutMs);
+            const r = await hifiFetch(`${HIFI_API_URL}/resolve?${params}`, timeoutMs, timeoutMs >= 20000);
             if (!r.ok) return null;
             const item = toTrack(objectRecord(await r.json()).item);
             return item && looseSameRecording({ title: source.title, artist: source.artist, duration: source.durationSec }, item, 6) ? item : null;

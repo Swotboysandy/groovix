@@ -21,6 +21,17 @@ const emptyProfile = (): ListeningProfile => ({
     likedTracks: [],
 });
 
+/** The same song can be saved under ids from two sources; keep its latest play only. */
+export function uniqueSongs(tracks: Track[]): Track[] {
+    const seen = new Set<string>();
+    return tracks.filter(track => {
+        const key = `${track.title}|${track.artist?.name ?? ''}`.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+    });
+}
+
 export async function getListeningProfile(): Promise<ListeningProfile> {
     try {
         const raw = await AsyncStorage.getItem(KEY);

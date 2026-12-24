@@ -12,6 +12,8 @@ import com.brentvatne.exoplayer.RemoteControlHooks
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.player.equalizer.EqualizerPackage
 import com.player.haptics.HapticsPackage
+import com.player.ota.OtaPackage
+import com.player.ota.OtaUpdates
 import com.player.equalizer.EqualizerProcessor
 
 @UnstableApi
@@ -28,7 +30,10 @@ class MainApplication : Application(), ReactApplication {
           add(EqualizerPackage())
           add(HapticsPackage())
           add(com.player.youtube.YouTubeAudioPackage())
+          add(OtaPackage())
         },
+      // A signed JavaScript update, when one is installed; otherwise the APK's own code.
+      jsBundleFilePath = OtaUpdates.bundlePath(applicationContext),
     )
   }
 

@@ -118,7 +118,7 @@ const styles = StyleSheet.create({
     groovixText: {
         color: COLORS.text,
         fontSize: 42,
-        fontFamily: 'Inter-Bold',
+        fontFamily: 'SFProDisplay-Bold',
         letterSpacing: 7,
         textAlign: 'center',
     },

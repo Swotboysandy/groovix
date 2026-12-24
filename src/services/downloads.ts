@@ -1,11 +1,14 @@
+import NetInfo from '@react-native-community/netinfo';
 import RNFS from 'react-native-fs';
 import { API, getDashManifestDuration, getTidalSegmentProxyUrl } from '../api';
+import { getPrefs } from '../store/preferences';
 import type { Track, VerifiedFormat } from '../types';
 
 // Keep MPD first so a seekable offline DASH package wins over a legacy
 // concatenated .m4a if both exist during a one-time download migration.
 const AUDIO_EXTENSIONS = ['mpd', 'flac', 'm4a', 'mp3', 'aac', 'ogg', 'wav'];
 const DOWNLOAD_DIRECTORY = `${RNFS.DocumentDirectoryPath}/GroovixDownloads`;
+const activeDownloads = new Set<string>();
 
 export type DownloadProgress = {
     progress: number;
@@ -18,6 +21,23 @@ export class DownloadCancelledError extends Error {
         this.name = 'DownloadCancelledError';
     }
 }
+
+export class DownloadWifiRequiredError extends Error {
+    constructor() {
+        super('Connect to Wi-Fi or turn off Wi-Fi-only downloads in Settings.');
+        this.name = 'DownloadWifiRequiredError';
+    }
+}
+
+async function checkDownloadConnection(shouldCancel?: () => boolean) {
+    if (shouldCancel?.()) throw new DownloadCancelledError();
+    const wifiOnly = (await getPrefs())?.downloadWifiOnly ?? true;
+    const network = wifiOnly ? await NetInfo.fetch() : null;
+    if (shouldCancel?.()) throw new DownloadCancelledError();
+    if (network && (network.type !== 'wifi' || network.isConnected === false)) throw new DownloadWifiRequiredError();
+}
+
+type OfflineDownload = { path: string; bytes: number; format: Omit<VerifiedFormat, 'bytes'> | null };
 
 export type DownloadedTrackFile = {
     name: string;
@@ -50,7 +70,8 @@ async function ensureDownloadDirectory() {
 }
 
 function fileExtension(url: string, fallback: string): string {
-    const clean = url.split('?')[0].toLowerCase();
+    const clean = url.split(/[?#]/)[0].toLowerCase();
+    if (clean.endsWith('.mp4')) return 'm4a';
     return AUDIO_EXTENSIONS.find(extension => clean.endsWith(`.${extension}`)) || fallback;
 }
 
@@ -123,10 +144,14 @@ async function downloadDashResource(url: string, destination: string) {
     return RNFS.downloadFile({ fromUrl: proxied, toFile: destination }).promise;
 }
 
-async function downloadDashAudio(mpdUrl: string, destination: string, startAt: number, onProgress?: (value: DownloadProgress) => void, shouldCancel?: () => boolean) {
-    const response = await fetch(mpdUrl);
-    if (!response.ok) throw new Error(`Could not read the lossless manifest (HTTP ${response.status}).`);
-    const manifest = await response.text();
+async function downloadDashAudio(mpdUrl: string, destination: string, startAt: number, onProgress?: (value: DownloadProgress) => void, shouldCancel?: () => boolean, dashXml?: string) {
+    let manifest = dashXml || '';
+    if (!manifest) {
+        const response = await fetch(mpdUrl);
+        if (!response.ok) throw new Error(`Could not read the lossless manifest (HTTP ${response.status}).`);
+        manifest = await response.text();
+        mpdUrl = response.url || mpdUrl;
+    }
     const manifestDuration = getDashManifestDuration(manifest);
     if (manifestDuration > 0 && manifestDuration <= 35) {
         throw new Error('This source is only a preview and cannot be saved as a full song.');
@@ -137,7 +162,7 @@ async function downloadDashAudio(mpdUrl: string, destination: string, startAt: n
     const baseUrl = manifest.match(/<BaseURL[^>]*>([^<]+)<\/BaseURL>/i)?.[1]?.replace(/&amp;/g, '&').trim();
     let segmentBase = mpdUrl;
     try {
-        if (baseUrl) segmentBase = new URL(baseUrl, mpdUrl).toString();
+        if (baseUrl) segmentBase = /^https?:\/\//i.test(baseUrl) ? baseUrl : new URL(baseUrl, mpdUrl).toString();
     } catch { /* retain manifest URL as the base */ }
     let initializationUrl = rawInitializationUrl;
     let mediaTemplate = rawMediaTemplate;
@@ -151,7 +176,9 @@ async function downloadDashAudio(mpdUrl: string, destination: string, startAt: n
         const repeat = Number(match[1].match(/\br="(-?\d+)"/i)?.[1] || 0);
         return count + Math.max(1, repeat + 1);
     }, 0);
-    if (!initializationUrl || !mediaTemplate || !segmentCount || !mediaTemplate.includes('$Number$')) {
+    if (!rawInitializationUrl || !rawMediaTemplate || !segmentCount || !mediaTemplate.includes('$Number$')
+        || !/^https?:\/\//i.test(initializationUrl) || !/^https?:\/\//i.test(mediaTemplate)
+        || /\br="-\d+"/i.test(timeline)) {
         throw new Error('This lossless stream cannot be packaged for offline playback.');
     }
 
@@ -176,13 +203,14 @@ async function downloadDashAudio(mpdUrl: string, destination: string, startAt: n
             bytes += segment.bytesWritten;
             onProgress?.({ progress: Math.min(0.98, startAt + ((index + 1) / segmentCount) * (0.98 - startAt)), stage: 'downloading' });
         }
+        if (shouldCancel?.()) throw new DownloadCancelledError();
 
         // A flattened sequence of fragmented MP4 chunks has no random-access index.
         // Retaining DASH structure lets ExoPlayer map a seek time to the right segment.
         const packageName = packageDirectory.substring(packageDirectory.lastIndexOf('/') + 1);
         let localTemplate = replaceXmlAttribute(template, 'initialization', `${encodeURIComponent(packageName)}/init.m4s`);
         localTemplate = replaceXmlAttribute(localTemplate, 'media', `${encodeURIComponent(packageName)}/segment-$Number$.m4s`);
-        const localManifest = manifest.replace(template, localTemplate);
+        const localManifest = manifest.replace(template, localTemplate).replace(/<BaseURL\b[^>]*>[\s\S]*?<\/BaseURL>/gi, '');
         await RNFS.writeFile(partial, localManifest, 'utf8');
 
         await removeIfPresent(packageDirectory);
@@ -197,6 +225,13 @@ async function downloadDashAudio(mpdUrl: string, destination: string, startAt: n
     }
 }
 
+async function isUsableDashDownload(path: string): Promise<boolean> {
+    const manifest = await RNFS.readFile(path, 'utf8').catch(() => '');
+    if (!manifest) return false;
+    const duration = getDashManifestDuration(manifest);
+    return duration <= 0 || duration > 35;
+}
+
 export async function findDownloadedTrack(track: Track): Promise<string | null> {
     await ensureDownloadDirectory();
     const baseName = downloadBaseName(track);
@@ -204,14 +239,9 @@ export async function findDownloadedTrack(track: Track): Promise<string | null> 
     for (const directory of directories) {
         for (const extension of AUDIO_EXTENSIONS) {
             const path = `${directory}/${baseName}.${extension}`;
-            if (await RNFS.exists(path)) {
-                if (extension === 'mpd') {
-                    const manifest = await RNFS.readFile(path, 'utf8').catch(() => '');
-                    const duration = getDashManifestDuration(manifest);
-                    if (duration > 0 && duration <= 35) continue;
-                }
-                return path;
-            }
+            if (!(await RNFS.exists(path))) continue;
+            if (extension === 'mpd' && !(await isUsableDashDownload(path))) continue;
+            return path;
         }
     }
     return null;
@@ -222,8 +252,28 @@ export async function downloadTrackForOffline(
     quality: string,
     onProgress?: (value: DownloadProgress) => void,
     shouldCancel?: () => boolean,
-): Promise<{ path: string; bytes: number; format: Omit<VerifiedFormat, 'bytes'> | null }> {
-    await ensureDownloadDirectory();
+): Promise<OfflineDownload> {
+    const baseName = downloadBaseName(track);
+    // Each download entry point shares this basename, including the temporary
+    // files and sidecars used to promote the completed download.
+    const key = baseName.toLowerCase();
+    if (shouldCancel?.()) throw new DownloadCancelledError();
+    if (activeDownloads.has(key)) throw new Error('This song is already downloading.');
+    activeDownloads.add(key);
+    try {
+        return await downloadOrReuseTrack(track, baseName, quality, onProgress, shouldCancel);
+    } finally {
+        activeDownloads.delete(key);
+    }
+}
+
+async function downloadOrReuseTrack(
+    track: Track,
+    baseName: string,
+    quality: string,
+    onProgress?: (value: DownloadProgress) => void,
+    shouldCancel?: () => boolean,
+): Promise<OfflineDownload> {
     const existing = await findDownloadedTrack(track);
     if (existing) {
         const stat = await RNFS.stat(existing);
@@ -231,33 +281,41 @@ export async function downloadTrackForOffline(
     }
 
     onProgress?.({ progress: 0.03, stage: 'preparing' });
-    if (shouldCancel?.()) throw new DownloadCancelledError();
+    await checkDownloadConnection(shouldCancel);
     let sourceUrl = '';
     let dashUrl = '';
+    let dashXml: string | undefined;
     let extension = 'flac';
     let format: Omit<VerifiedFormat, 'bytes'> | null = null;
     let transferStart = 0.12;
 
     const stream = await API.getTrackStreamData(track, quality);
     if (shouldCancel?.()) throw new DownloadCancelledError();
-    if (stream.url && stream.url.toLowerCase().includes('.mpd')) {
+    if ((stream.isDash && stream.dashXml) || /\.mpd(?:[?#]|$)/i.test(stream.url)) {
         dashUrl = stream.url;
+        dashXml = stream.dashXml;
         extension = 'mpd';
         format = stream.format ? { ...stream.format, channels: 2 } : null;
         transferStart = 0.08;
-        onProgress?.({ progress: transferStart, stage: 'downloading' });
     } else if (stream.url) {
         sourceUrl = stream.url;
-        extension = fileExtension(stream.url, track.source === 'audius' ? 'mp3' : 'flac');
+        const codec = stream.format?.codec?.toLowerCase();
+        let fallbackExtension = track.source === 'audius' ? 'mp3' : 'flac';
+        if (codec === 'mp3') fallbackExtension = 'mp3';
+        else if (codec === 'aac' || codec?.startsWith('mp4a')) fallbackExtension = 'm4a';
+        extension = fileExtension(stream.url, fallbackExtension);
         format = stream.format ? { ...stream.format, channels: 2 } : null;
     } else {
         throw new Error('No offline source is currently available for this song.');
     }
 
-    const baseName = downloadBaseName(track);
     const destination = `${DOWNLOAD_DIRECTORY}/${baseName}.${extension}`;
-    const bytes = dashUrl
-        ? await downloadDashAudio(dashUrl, destination, transferStart, onProgress, shouldCancel)
+    // Resolve can take several seconds. Recheck the preference and connection
+    // before starting the audio transfer, then let the existing cancel path run.
+    await checkDownloadConnection(shouldCancel);
+    if (dashUrl || dashXml) onProgress?.({ progress: transferStart, stage: 'downloading' });
+    const bytes = dashUrl || dashXml
+        ? await downloadDashAudio(dashUrl, destination, transferStart, onProgress, shouldCancel, dashXml)
         : await downloadAtomically(sourceUrl, destination, transferStart, onProgress, shouldCancel);
     onProgress?.({ progress: 0.99, stage: 'finishing' });
 
@@ -288,12 +346,18 @@ export async function listDownloadedTracks(): Promise<DownloadedTrackFile[]> {
     const downloads: DownloadedTrackFile[] = [];
     for (const directory of directories) {
         const files = await RNFS.readDir(directory).catch(() => []);
-        for (const file of files) {
-            const extension = file.name.split('.').pop()?.toLowerCase();
-            if (!file.isFile() || !extension || !AUDIO_EXTENSIONS.includes(extension)) continue;
+        const audio = files.map(file => ({
+            file,
+            extension: file.name.match(/\.([^.]+)$/)?.[1].toLowerCase() || '',
+        })).filter(({ file, extension }) => file.isFile() && AUDIO_EXTENSIONS.includes(extension));
+        audio.sort((a, b) => AUDIO_EXTENSIONS.indexOf(a.extension) - AUDIO_EXTENSIONS.indexOf(b.extension)
+            || a.file.name.localeCompare(b.file.name));
+        for (const { file, extension } of audio) {
             const name = file.name.replace(/\.[^/.]+$/, '');
-            if (seen.has(name.toLowerCase())) continue;
-            seen.add(name.toLowerCase());
+            const key = name.toLowerCase();
+            if (seen.has(key)) continue;
+            if (extension === 'mpd' && !(await isUsableDashDownload(file.path))) continue;
+            seen.add(key);
             let metadata: DownloadMetadata | null = null;
             try {
                 metadata = JSON.parse(await RNFS.readFile(`${directory}/${name}.json`, 'utf8'));

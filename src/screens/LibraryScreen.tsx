@@ -9,7 +9,7 @@ import { API } from '../api';
 import type { Track } from '../types';
 import { usePlayerSummary } from '../context/PlayerContext';
 import { useTheme } from '../context/ThemeContext';
-import { getListeningProfile } from '../store/listeningProfile';
+import { getListeningProfile, uniqueSongs } from '../store/listeningProfile';
 import { currentYouTubeUser, myPlaylists, type YouTubePlaylist } from '../services/youtubeAccount';
 import { getImportedPlaylists, type ImportedPlaylist } from '../store/importedPlaylists';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
@@ -50,13 +50,15 @@ function ShelfCard({ item, c, width = SHELF_CARD_WIDTH }: { item: ShelfCardItem;
     );
 }
 
-// dashed "New playlist" tile sitting in line with the covers.
+// An action tile sitting in line with the covers.
 function NewShelfCard({ icon, label, subtitle, onPress, c, width = SHELF_CARD_WIDTH }: { icon: string; label: string; subtitle: string; onPress: () => void; c: GXColors; width?: number }) {
     return (
         <TouchableOpacity style={{ width }} onPress={onPress} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel={label}>
             <View style={[styles.cardArt, { width, height: width, borderWidth: 0, backgroundColor: c.surfaceVariant }]}>
                 <Ionicons name={icon} size={46} color={c.onBackground} />
             </View>
+            <Text style={[GX_TYPE.titleMedium, styles.cardTitle, { color: c.onBackground }]} numberOfLines={1}>{label}</Text>
+            <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]} numberOfLines={1}>{subtitle}</Text>
         </TouchableOpacity>
     );
 }
@@ -82,10 +84,10 @@ export default function LibraryScreen({ navigation }: any) {
         const [imported, profile] = await Promise.all([getImportedPlaylists(), getListeningProfile()]);
         setPlaylists(imported);
         setLiked(profile.likedTracks);
-        setRecent(profile.recentTracks);
-        // Signed in with Google: the account's YouTube playlists.
+        setRecent(uniqueSongs(profile.recentTracks));
+        // YouTube connected: the account's YouTube playlists.
         const user = await currentYouTubeUser().catch(() => null);
-        setYtPlaylists(user ? await myPlaylists().catch(() => []) : null);
+        setYtPlaylists(user?.youtube ? await myPlaylists().catch(() => []) : null);
     }, []);
 
     useFocusEffect(useCallback(() => { void load(); }, [load]));
@@ -154,16 +156,13 @@ export default function LibraryScreen({ navigation }: any) {
                 </View>
 
                 {gridShelf('Playlists', playlists.map(playlistItem), 'playlists', (
-                    <>
-                        <NewShelfCard icon="add" label="New playlist" subtitle="" onPress={() => navigation.navigate('Profile', { openImport: true })} c={c} />
-                        <NewShelfCard icon="link" label="Import a playlist link" subtitle="" onPress={() => navigation.navigate('Profile', { openImport: true })} c={c} />
-                    </>
-                ), 2)}
+                    <NewShelfCard icon="link" label="Import playlist" subtitle="From a link" onPress={() => navigation.navigate('Profile', { openImport: true })} c={c} />
+                ), 1)}
                 {ytPlaylists && gridShelf('From YouTube', ytPlaylists.map(playlist => ({
                     key: `yt-${playlist.id}`, title: playlist.title, subtitle: `Playlist · ${playlist.count} videos`, cover: playlist.thumbnail,
                     onPress: () => navigation.navigate('AlbumDetail', { collection: 'youtube', youtubePlaylistId: playlist.id, youtubePlaylistTitle: playlist.title, youtubePlaylistCover: playlist.thumbnail }),
                 })), 'youtube', (
-                    <NewShelfCard icon="heart" label="Liked on YouTube" subtitle="" onPress={() => navigation.navigate('AlbumDetail', { collection: 'youtubeLiked' })} c={c} />
+                    <NewShelfCard icon="heart" label="Liked on YouTube" subtitle="Playlist" onPress={() => navigation.navigate('AlbumDetail', { collection: 'youtubeLiked' })} c={c} />
                 ), 1)}
                 {liked.length > 0 && gridShelf('Liked songs', liked.map(track => trackItem(track, 'liked')), 'liked')}
                 {recent.length > 0 && gridShelf('Recently played', recent.map(track => trackItem(track, 'recent')), 'recent')}
@@ -203,7 +202,7 @@ export function LibraryGridPage({ navigation, route }: any) {
                 return;
             }
             const profile = await getListeningProfile();
-            const tracks = kind === 'liked' ? profile.likedTracks : profile.recentTracks;
+            const tracks = kind === 'liked' ? profile.likedTracks : uniqueSongs(profile.recentTracks);
             if (live) setItems(tracks.map(track => ({
                 key: `${kind}-${track.id}`, title: track.title, subtitle: track.artist?.name || '',
                 cover: API.getCoverUrl(track.album?.cover, 320), onPress: () => playTrack(track), current: currentTrack?.id === track.id,

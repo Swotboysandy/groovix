@@ -21,10 +21,18 @@ export async function exportData(): Promise<string> {
 export async function importData(): Promise<number> {
     if (!(await RNFS.exists(BACKUP_PATH))) throw new Error(`No backup found at ${BACKUP_PATH}`);
     const parsed = JSON.parse(await RNFS.readFile(BACKUP_PATH, 'utf8'));
-    if (parsed?.app !== 'Groovix' || typeof parsed?.data !== 'object') throw new Error('That file is not a Groovix backup.');
-    const pairs = Object.entries(parsed.data as Record<string, string>).filter(([key, value]) => ours(key) && typeof value === 'string');
+    const data: unknown = parsed?.data;
+    if (parsed?.app !== 'Groovix' || parsed.version !== 1 || !data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('That file is not a supported Groovix backup.');
+    }
+    const pairs = Object.entries(data);
+    if (!pairs.length || pairs.some(([key, value]) => !ours(key) || typeof value !== 'string')) {
+        throw new Error('The Groovix backup is empty or contains invalid data.');
+    }
     const existing = (await AsyncStorage.getAllKeys()).filter(ours);
-    await AsyncStorage.removeMany(existing);
+    const restored = new Set(pairs.map(([key]) => key));
+    const obsolete = existing.filter(key => !restored.has(key));
     await AsyncStorage.setMany(Object.fromEntries(pairs));
+    if (obsolete.length) await AsyncStorage.removeMany(obsolete);
     return pairs.length;
 }

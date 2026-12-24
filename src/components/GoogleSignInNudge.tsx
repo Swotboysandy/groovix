@@ -21,7 +21,7 @@ export default function GoogleSignInNudge() {
             if (!active || user) return;
             showDialog({
                 title: 'Sign in with Google',
-                message: 'Groovix needs a Google sign-in to keep your access. Signing in also brings your YouTube likes, playlists and subscriptions to Home.',
+                message: 'Groovix needs a Google sign-in to keep your access. It only asks for your name and email.',
                 icon: 'logo-google',
                 actions: [
                     { text: 'Later', tone: 'neutral' },

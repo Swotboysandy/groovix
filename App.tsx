@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, StyleSheet, Animated, ImageBackground, Platform, PermissionsAndroid, StatusBar } from 'react-native';
+import { View, Text, StyleSheet, Animated, Platform, PermissionsAndroid, StatusBar } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { NavigationContainer, DarkTheme, type LinkingOptions, type NavigatorScreenParams } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -30,14 +30,14 @@ import GoogleSignInNudge from './src/components/GoogleSignInNudge';
 import PlayerNotices from './src/components/PlayerNotices';
 import BrandIntro from './src/components/BrandIntro';
 import DeviceAccessGate from './src/components/DeviceAccessGate';
-import { PlayerProvider, usePlayerSummary } from './src/context/PlayerContext';
+import { PlayerProvider } from './src/context/PlayerContext';
 import { JamProvider, useJam } from './src/context/JamContext';
 import { getPrefs } from './src/store/preferences';
 import { AppResetContext } from './src/context/AppContext';
 import { ThemeProvider, useTheme } from './src/context/ThemeContext';
 import { DialogProvider } from './src/context/DialogContext';
 import { statusBarStyleForDevice } from './src/hooks/useScreenStatusBar';
-import { API } from './src/api';
+import { markOtaReady } from './src/services/otaUpdates';
 import { JAM_LINK_PREFIX } from './src/services/jamLinks';
 
 type MainTabParams = {
@@ -198,10 +198,6 @@ function SearchTab() {
 function TabsWithMiniPlayer() {
   const { room } = useJam();
   const { colors, theme } = useTheme();
-  const { currentTrack } = usePlayerSummary();
-  const tabArtwork = currentTrack?.album?.cover
-    ? API.getCoverUrl(currentTrack.album.cover, 320)
-    : '';
   return (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
       <StatusBar
@@ -216,80 +212,11 @@ function TabsWithMiniPlayer() {
           <FloatingTabBar
             {...props}
             light={theme === 'soundwave'}
-            artwork={tabArtwork}
             hidden={['Profile']}
             icons={{ ListenNow: ['home', 'home-outline'], Explore: ['grid', 'grid-outline'], Library: ['albums', 'albums-outline'], Search: ['search', 'search-outline'], Jam: ['radio', 'radio-outline'] }}
           />
         )}
-        screenOptions={({ route }) => ({
-          headerShown: false,
-          tabBarStyle: {
-            backgroundColor: 'transparent',
-            width: '100%',
-            marginHorizontal: 0,
-            left: 0,
-            right: 0,
-            borderTopColor: theme === 'soundwave'
-              ? 'rgba(23,28,38,0.10)'
-              : 'rgba(255,255,255,0.08)',
-            borderTopWidth: 0.5,
-            height: 80,
-            paddingBottom: 20,
-            paddingTop: 8,
-            elevation: 0,
-            shadowOpacity: 0,
-          },
-          tabBarBackground: () => (
-            <View style={StyleSheet.absoluteFill}>
-              {tabArtwork ? (
-                <ImageBackground
-                  source={{ uri: tabArtwork }}
-                  resizeMode="cover"
-                  blurRadius={28}
-                  style={StyleSheet.absoluteFill}
-                />
-              ) : null}
-              <View
-                style={[
-                  StyleSheet.absoluteFill,
-                  {
-                    backgroundColor: theme === 'soundwave'
-                      ? 'rgba(255,255,255,0.58)'
-                      : 'rgba(10,10,12,0.38)',
-                  },
-                ]}
-              />
-            </View>
-          ),
-          tabBarActiveTintColor: theme === 'soundwave' ? '#171C26' : '#FFFFFF',
-          tabBarInactiveTintColor: theme === 'soundwave'
-            ? 'rgba(23,28,38,0.72)'
-            : 'rgba(255,255,255,0.58)',
-          tabBarIcon: ({ focused, color }) => {
-            const iconColor = theme === 'soundwave'
-              ? (focused ? '#171C26' : 'rgba(23,28,38,0.72)')
-              : (focused ? '#FFFFFF' : 'rgba(255,255,255,0.58)');
-            const iconName = route.name === 'ListenNow'
-              ? (focused ? 'play' : 'play-outline')
-              : route.name === 'Search'
-                ? (focused ? 'search' : 'search-outline')
-                : route.name === 'Jam'
-                  ? (focused ? 'radio' : 'radio-outline')
-                  : route.name === 'Profile'
-                    ? (focused ? 'person' : 'person-outline')
-                    : null;
-            if (!iconName) return null;
-            return (
-              <View style={styles.tabIconContainer}>
-                <Ionicons
-                  name={iconName}
-                  size={24}
-                  color={iconColor}
-                />
-              </View>
-            );
-          },
-        })}
+        screenOptions={{ headerShown: false }}
       >
         <Tab.Screen name="ListenNow" component={ListenNowTab} options={{ tabBarLabel: 'Home' }} />
         <Tab.Screen name="Explore" component={ExploreTab} />
@@ -298,7 +225,7 @@ function TabsWithMiniPlayer() {
         <Tab.Screen
           name="Jam"
           component={JamTab}
-          options={{ tabBarLabel: 'Jam', tabBarBadge: room ? '●' : undefined, tabBarBadgeStyle: { backgroundColor: 'transparent', color: '#4caf50', fontSize: 10 } }}
+          options={{ tabBarLabel: 'Jam', tabBarBadge: room ? '●' : undefined, tabBarBadgeStyle: { backgroundColor: 'transparent', color: '#4CAF50', fontSize: 10 } }}
         />
         <Tab.Screen name="Profile" component={ProfileScreen} />
       </Tab.Navigator>
@@ -323,6 +250,13 @@ export default function App() {
         .catch(() => { /* playback still works if the user declines */ });
     }
   }, []);
+
+  // An in-app update counts as good only once the app has drawn and stayed up.
+  useEffect(() => {
+    if (!introDone || !ready) return;
+    const timer = setTimeout(markOtaReady, 5000);
+    return () => clearTimeout(timer);
+  }, [introDone, ready]);
 
   if (!introDone) {
     return (
@@ -398,11 +332,5 @@ const styles = StyleSheet.create({
   },
   bannerOffline: { backgroundColor: '#1a1a1a', borderWidth: 1, borderColor: 'rgba(255,255,255,0.1)' },
   bannerOnline: { backgroundColor: '#1a3d2b', borderWidth: 1, borderColor: 'rgba(76,175,80,0.4)' },
-  bannerText: { fontFamily: 'Inter-SemiBold', color: '#fff', fontSize: 13, flex: 1 },
-  tabIconContainer: {
-    width: 64,
-    height: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  bannerText: { fontFamily: 'SFProDisplay-Semibold', color: '#fff', fontSize: 13, flex: 1 },
 });

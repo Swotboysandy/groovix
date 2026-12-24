@@ -53,7 +53,7 @@ export function looseSameRecording(source: Recording, candidate: Track, toleranc
     if (sameRecording(source, candidate)) return true;
     const a = recordingTitle(source.title);
     const b = recordingTitle(candidate.title);
-    if (!a || !b || !(a.startsWith(b) || b.startsWith(a))) return false;
+    if (!a || !b || !(a === b || a.startsWith(`${b} `) || b.startsWith(`${a} `))) return false;
     if (recordingVariant(source.title) !== recordingVariant(candidate.title)) return false;
     const credits = (value: string) => value.replace(/\s*-\s*Topic$/i, '')
         .split(/,|&|;|\bfeat\.?\s|\bfeaturing\s|\band\b/i).map(normalizeMusicText).filter(Boolean);

@@ -7,10 +7,11 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { API } from '../api';
 import TouchableScale from '../components/TouchableScale';
+import Button from '../components/Button';
 import SkeletonPulse from '../components/SkeletonPulse';
 import { usePlayerSummary } from '../context/PlayerContext';
 import { useTheme } from '../context/ThemeContext';
-import { getListeningProfile } from '../store/listeningProfile';
+import { getListeningProfile, uniqueSongs } from '../store/listeningProfile';
 import { getUserProfile } from '../store/userProfile';
 import { appSettings } from '../store/appSettings';
 import { useFocusEffect } from '@react-navigation/native';
@@ -19,7 +20,7 @@ import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
 import { ProfileCircle } from '../components/GlassHeader';
 import { useSongMenu } from '../components/SongMenu';
 import { currentYouTubeUser, likedTracks, subscribedArtists } from '../services/youtubeAccount';
-import { ACCENT_RED, GX_DARK, GX_LIGHT, GX_TYPE, HERO_CARD_RATIO, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH, heroCardWidth, trackColumnWidth } from '../theme/groovix';
+import { GX_DARK, GX_LIGHT, GX_TYPE, HERO_CARD_RATIO, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH, heroCardWidth, trackColumnWidth, type GXColors } from '../theme/groovix';
 import { HOME_SUPPLEMENT_BROWSE_IDS, home, homeSupplement, mapConcurrent, moreHome, youtubeAlbum, youtubeTrack, type YtShelf } from '../services/ytmusic';
 
 /** A YouTube Music Home shelf once its items are matched to playable songs/albums. */
@@ -29,6 +30,7 @@ const SHELF_ITEMS = 16;
 /** The last Home that loaded, painted instantly on the next launch while it refreshes. */
 const HOME_CACHE_KEY = 'groovix:home-cache-v1';
 const MIN_SHELF_ITEMS = 4;
+const SHELF_GAP = 14;
 
 function uniqueTracks(tracks: Track[]): Track[] {
     const seen = new Set<number>();
@@ -43,7 +45,7 @@ function cover(track: Track, size: number): string {
  * A YouTube shelf as it comes, the way BitChord paints Home: nothing is matched
  * up front, each song is matched to its playable recording when it plays.
  */
-async function resolveShelf(shelf: YtShelf, key: string): Promise<Shelf | null> {
+function toShelf(shelf: YtShelf, key: string): Shelf | null {
     if (shelf.kind === 'songs') {
         const tracks = uniqueTracks(shelf.items.slice(0, SHELF_ITEMS).map(youtubeTrack));
         return tracks.length >= MIN_SHELF_ITEMS ? { key, title: shelf.title, tracks } : null;
@@ -51,6 +53,77 @@ async function resolveShelf(shelf: YtShelf, key: string): Promise<Shelf | null> 
     const albums = shelf.items.slice(0, SHELF_ITEMS).map(youtubeAlbum);
     return albums.length >= MIN_SHELF_ITEMS ? { key, title: shelf.title, albums } : null;
 }
+
+function toShelves(shelves: YtShelf[], prefix: string): Shelf[] {
+    return shelves.map((shelf, index) => toShelf(shelf, `${prefix}-${index}`))
+        .filter((shelf): shelf is Shelf => shelf !== null);
+}
+
+const NO_ITEMS: Track[] = [];
+
+function CardSeparator() {
+    return <View style={styles.cardSeparator} />;
+}
+
+/** Memoized with its cards, so scrolling Home never redraws rows that did not change. */
+const CardRow = React.memo(function CardRow({ items, cardWidth, renderCard, currentId }: {
+    items: (Track | Album)[];
+    cardWidth: number;
+    renderCard: (item: Track | Album, currentId?: number) => React.ReactElement;
+    currentId?: number;
+}) {
+    const batchSize = cardWidth > SHELF_CARD_WIDTH ? 2 : 3;
+    return (
+        <FlatList
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            data={items}
+            extraData={currentId}
+            keyExtractor={(item, index) => `${item.id}-${index}`}
+            renderItem={({ item }) => renderCard(item, currentId)}
+            ItemSeparatorComponent={CardSeparator}
+            contentContainerStyle={styles.cardRow}
+            getItemLayout={(_, index) => ({
+                index,
+                length: cardWidth,
+                offset: PAGE_GUTTER + index * (cardWidth + SHELF_GAP),
+            })}
+            initialNumToRender={batchSize}
+            maxToRenderPerBatch={batchSize}
+            windowSize={3}
+        />
+    );
+});
+
+/** The art rounds itself: clipping it with a rounded parent costs far more on every frame. */
+const ShelfCard = React.memo(function ShelfCard({ item, current, onPress, onLongPress, c }: {
+    item: Track | Album; current: boolean; c: GXColors;
+    onPress: (item: Track | Album) => void; onLongPress: (item: Track | Album) => void;
+}) {
+    const art = 'album' in item ? cover(item, 320) : API.getCoverUrl((item as Album).cover, 320);
+    return (
+        <TouchableScale style={styles.shelfCard} activeScale={0.96} onPress={() => onPress(item)} onLongPress={() => onLongPress(item)} accessibilityRole="button" accessibilityLabel={'album' in item ? `Play ${item.title}` : item.title}>
+            <Image source={{ uri: art }} style={[styles.shelfArt, { backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]} />
+            <Text style={[GX_TYPE.titleMedium, styles.shelfTitle, { color: current ? PLAYING_ACCENT : c.onBackground }]} numberOfLines={1}>{item.title}</Text>
+            <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]} numberOfLines={1}>{item.artist?.name}</Text>
+        </TouchableScale>
+    );
+});
+
+const HeroCard = React.memo(function HeroCard({ track, width, current, onPress, onLongPress, c }: {
+    track: Track; width: number; current: boolean; c: GXColors;
+    onPress: (item: Track | Album) => void; onLongPress: (item: Track | Album) => void;
+}) {
+    return (
+        <TouchableScale style={[styles.heroCard, { width }]} activeScale={0.97} onPress={() => onPress(track)} onLongPress={() => onLongPress(track)} accessibilityRole="button" accessibilityLabel={`Play ${track.title}`}>
+            <Image source={{ uri: cover(track, 640) }} style={[StyleSheet.absoluteFill, styles.heroArt, { backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]} />
+            <LinearGradient colors={['transparent', 'rgba(0,0,0,0.78)']} style={styles.heroCaption}>
+                <Text style={[GX_TYPE.titleLarge, { color: current ? PLAYING_ACCENT : '#FFFFFF' }]} numberOfLines={1}>{track.title}</Text>
+                <Text style={[GX_TYPE.bodyMedium, { color: 'rgba(255,255,255,0.72)' }]} numberOfLines={2}>{track.artist?.name}</Text>
+            </LinearGradient>
+        </TouchableScale>
+    );
+});
 
 export default function HomeScreen({ navigation }: any) {
     const { playTrack, currentTrack } = usePlayerSummary();
@@ -80,17 +153,24 @@ export default function HomeScreen({ navigation }: any) {
     const [refreshing, setRefreshing] = useState(false);
     const generation = useRef(0);
     const continuation = useRef<string | null>(null);
+    const consumedContinuations = useRef(new Set<string>());
 
-    // Shelves arrive one at a time; a title already on the page is not added twice.
-    const publishedCount = useRef(0);
+    // Keep the visible Home until the first nonempty response of a refresh.
     const shelvesRef = useRef<Shelf[]>([]);
-    const showingCache = useRef(false);
-    const publish = useCallback((gen: number, shelf: Shelf | null) => {
-        if (!shelf || gen !== generation.current) return;
-        publishedCount.current += 1;
-        const base = showingCache.current ? [] : shelvesRef.current;
-        showingCache.current = false;
-        shelvesRef.current = base.some(item => item.title.toLocaleLowerCase() === shelf.title.toLocaleLowerCase()) ? base : [...base, shelf];
+    const freshFeed = useRef(false);
+    const publish = useCallback((gen: number, incoming: Shelf[]) => {
+        if (!incoming.length || gen !== generation.current) return;
+        const base = freshFeed.current ? shelvesRef.current : [];
+        const titles = new Set(base.map(shelf => shelf.title.toLocaleLowerCase()));
+        const additions = incoming.filter(shelf => {
+            const title = shelf.title.toLocaleLowerCase();
+            if (titles.has(title)) return false;
+            titles.add(title);
+            return true;
+        });
+        if (!additions.length) return;
+        freshFeed.current = true;
+        shelvesRef.current = [...base, ...additions];
         setShelves(shelvesRef.current);
     }, []);
 
@@ -98,41 +178,46 @@ export default function HomeScreen({ navigation }: any) {
     const loadHome = useCallback(async () => {
         const gen = ++generation.current;
         continuation.current = null;
-        publishedCount.current = 0;
+        consumedContinuations.current.clear();
+        freshFeed.current = false;
         // A page that was loading belongs to the old Home; don't let it block paging.
         setLoadingMore(false);
-        // A cached Home stays on screen until fresh shelves replace it.
-        if (!showingCache.current) { shelvesRef.current = []; setShelves([]); }
         setFailed(false);
         setPending(1 + HOME_SUPPLEMENT_BROWSE_IDS.length);
-        getListeningProfile().then(profile => { if (gen === generation.current) setRecentTracks(profile.recentTracks.slice(0, 12)); }).catch(() => {});
+        getListeningProfile().then(profile => { if (gen === generation.current) setRecentTracks(uniqueSongs(profile.recentTracks).slice(0, 12)); }).catch(() => {});
 
         const settle = () => { if (gen === generation.current) setPending(count => Math.max(0, count - 1)); };
-        const homePage = home().then(async feed => {
+        const homePage = home().then(feed => {
+            if (gen !== generation.current) return;
             continuation.current = feed.continuation;
-            // Match every shelf at once, then show them in YouTube's order.
-            const resolved = feed.shelves.map((shelf, index) => resolveShelf(shelf, `home-${index}`));
-            for (const shelf of resolved) publish(gen, await shelf);
-        });
+            publish(gen, toShelves(feed.shelves, 'home'));
+        }).finally(settle);
+        const homeSettled = homePage.catch(() => {});
         const supplements = HOME_SUPPLEMENT_BROWSE_IDS.map(browseId => homeSupplement(browseId).then(async list => {
-            const resolved = list.map((shelf, index) => resolveShelf(shelf, `${browseId}-${index}`));
-            await homePage.catch(() => {});
-            for (const shelf of resolved) publish(gen, await shelf);
+            await homeSettled;
+            if (gen === generation.current) publish(gen, toShelves(list, browseId));
         }).finally(settle));
-        // Signed in with Google: the account's own likes and subscriptions.
+        const supplementsSettled = Promise.allSettled(supplements);
+        // YouTube connected: the account's own likes and subscriptions.
         const personal = currentYouTubeUser().then(async user => {
-            if (!user) return;
+            if (!user?.youtube || gen !== generation.current) return;
             const [likes, artists] = await Promise.all([likedTracks().catch(() => []), subscribedArtists().catch(() => [])]);
-            if (likes.length >= MIN_SHELF_ITEMS) publish(gen, { key: 'yt-liked', title: 'Liked on YouTube', tracks: likes.slice(0, SHELF_ITEMS) });
+            await homeSettled;
+            // When the primary feed has no hero, give public supplements the
+            // first chance to supply it before showing account shelves.
+            if (!freshFeed.current || !shelvesRef.current.some(shelf => shelf.tracks?.length)) await supplementsSettled;
+            if (gen !== generation.current) return;
+            if (likes.length >= MIN_SHELF_ITEMS) publish(gen, [{ key: 'yt-liked', title: 'Liked on YouTube', tracks: likes.slice(0, SHELF_ITEMS) }]);
             const fromArtists = await mapConcurrent(artists.slice(0, 6), 3, name => API.search(name).then(found => found.slice(0, 3)).catch(() => [] as Track[]));
             const tracks = uniqueTracks(fromArtists.flat());
-            if (tracks.length >= MIN_SHELF_ITEMS) publish(gen, { key: 'yt-subs', title: 'From your subscriptions', tracks });
+            if (tracks.length >= MIN_SHELF_ITEMS) publish(gen, [{ key: 'yt-subs', title: 'From your subscriptions', tracks }]);
         }).catch(() => {});
-        await Promise.allSettled([homePage.finally(settle), ...supplements, personal]);
+        await Promise.all([homeSettled, supplementsSettled, personal]);
         if (gen !== generation.current) return;
         // YouTube Music gave nothing playable (blocked on this network, or no
         // matches): fill Home from the catalogue's own charts and searches.
-        if (publishedCount.current === 0) {
+        if (!freshFeed.current) {
+            setPending(1);
             const fallback = await Promise.allSettled([
                 API.getGlobalChart(SHELF_ITEMS, 0),
                 API.search('top hits'),
@@ -140,41 +225,46 @@ export default function HomeScreen({ navigation }: any) {
             ]);
             if (gen !== generation.current) return;
             const titles = ['Top charts', 'Popular right now', 'New music'];
-            fallback.forEach((result, index) => {
+            const incoming = fallback.flatMap((result, index) => {
                 const tracks = result.status === 'fulfilled' ? uniqueTracks(result.value).slice(0, SHELF_ITEMS) : [];
-                if (tracks.length >= MIN_SHELF_ITEMS) publish(gen, { key: `fallback-${index}`, title: titles[index], tracks });
+                return tracks.length >= MIN_SHELF_ITEMS ? [{ key: `fallback-${index}`, title: titles[index], tracks }] : [];
             });
-            if (publishedCount.current === 0) setFailed(true);
+            publish(gen, incoming);
+            if (!freshFeed.current) setFailed(true);
         }
-        if (publishedCount.current > 0) AsyncStorage.setItem(HOME_CACHE_KEY, JSON.stringify(shelvesRef.current)).catch(() => {});
+        if (freshFeed.current) AsyncStorage.setItem(HOME_CACHE_KEY, JSON.stringify(shelvesRef.current)).catch(() => {});
+        setPending(0);
         setRefreshing(false);
     }, [publish]);
 
     useEffect(() => {
         let live = true;
+        const gen = generation.current;
         AsyncStorage.getItem(HOME_CACHE_KEY).then(raw => {
             const cached: Shelf[] = raw ? JSON.parse(raw) : [];
-            if (live && cached.length && publishedCount.current === 0) {
-                showingCache.current = true;
+            if (live && gen === generation.current && Array.isArray(cached) && cached.length) {
                 shelvesRef.current = cached;
                 setShelves(cached);
             }
-        }).catch(() => {}).finally(() => { if (live) void loadHome(); });
+        }).catch(() => {}).finally(() => { if (live && gen === generation.current) void loadHome(); });
         return () => { live = false; generation.current += 1; };
     }, [loadHome]);
 
     // More shelves past the first page, following Home's own continuation.
     const loadMore = useCallback(async () => {
         const token = continuation.current;
-        if (!token || loadingMore || pending > 0) return;
+        if (!token || consumedContinuations.current.has(token) || loadingMore || pending > 0) return;
         const gen = generation.current;
         continuation.current = null;
         setLoadingMore(true);
         try {
             const feed = await moreHome(token);
             if (gen !== generation.current) return;
-            continuation.current = feed.continuation;
-            for (const [index, shelf] of feed.shelves.entries()) publish(gen, await resolveShelf(shelf, `more-${token.slice(-6)}-${index}`));
+            const incoming = toShelves(feed.shelves, `more-${consumedContinuations.current.size}`);
+            consumedContinuations.current.add(token);
+            continuation.current = feed.continuation && !consumedContinuations.current.has(feed.continuation)
+                ? feed.continuation : null;
+            publish(gen, incoming);
         } catch {
             if (gen === generation.current) continuation.current = token;
         } finally {
@@ -184,6 +274,7 @@ export default function HomeScreen({ navigation }: any) {
 
     const isCurrent = (track: Track) => currentTrack?.id === track.id;
     const heroShelf = shelves.find(shelf => shelf.tracks);
+    const heroTracks = useMemo(() => heroShelf?.tracks?.slice(0, 10) ?? NO_ITEMS, [heroShelf]);
     const rest = useMemo(() => shelves.filter(shelf => shelf !== heroShelf), [shelves, heroShelf]);
 
     const recentColumns = useMemo(() => {
@@ -201,37 +292,28 @@ export default function HomeScreen({ navigation }: any) {
         </View>
     );
 
-    const renderShelfCard = (track: Track, keyPrefix: string) => (
-        <TouchableScale key={`${keyPrefix}-${track.id}`} style={styles.shelfCard} activeScale={0.96} onPress={() => playTrack(track)} onLongPress={() => songMenu({ kind: 'track', track }, navigation)} accessibilityRole="button" accessibilityLabel={`Play ${track.title}`}>
-            <View style={[styles.shelfArt, { backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]}>
-                <Image source={{ uri: cover(track, 320) }} style={StyleSheet.absoluteFill} />
-            </View>
-            <Text style={[GX_TYPE.titleMedium, styles.shelfTitle, { color: isCurrent(track) ? PLAYING_ACCENT : c.onBackground }]} numberOfLines={1}>{track.title}</Text>
-            <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]} numberOfLines={1}>{track.artist?.name}</Text>
-        </TouchableScale>
-    );
-
-    const renderAlbumCard = (album: Album, keyPrefix: string) => (
-        <TouchableScale key={`${keyPrefix}-${album.id}`} style={styles.shelfCard} activeScale={0.96} onPress={() => (album as { ytBrowseId?: string }).ytBrowseId
-            ? navigation.navigate('AlbumDetail', { ytPlaylistId: (album as { ytBrowseId?: string }).ytBrowseId, ytPlaylistData: { browseId: (album as { ytBrowseId?: string }).ytBrowseId, title: album.title, subtitle: album.artist?.name ?? '', thumbnail: album.cover } })
-            : navigation.navigate('AlbumDetail', { albumId: album.id, albumData: album })} onLongPress={() => songMenu({ kind: 'album', album }, navigation)} accessibilityRole="button" accessibilityLabel={album.title}>
-            <View style={[styles.shelfArt, { backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]}>
-                <Image source={{ uri: API.getCoverUrl(album.cover, 320) }} style={StyleSheet.absoluteFill} />
-            </View>
-            <Text style={[GX_TYPE.titleMedium, styles.shelfTitle, { color: c.onBackground }]} numberOfLines={1}>{album.title}</Text>
-            <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant }]} numberOfLines={1}>{album.artist?.name}</Text>
-        </TouchableScale>
-    );
-
-    const renderHeroCard = (track: Track, keyPrefix: string) => (
-        <TouchableScale key={`${keyPrefix}-${track.id}`} style={[styles.heroCard, { width: heroWidth, backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]} activeScale={0.97} onPress={() => playTrack(track)} onLongPress={() => songMenu({ kind: 'track', track }, navigation)} accessibilityRole="button" accessibilityLabel={`Play ${track.title}`}>
-            <Image source={{ uri: cover(track, 640) }} style={StyleSheet.absoluteFill} />
-            <LinearGradient colors={['transparent', 'rgba(0,0,0,0.78)']} style={styles.heroCaption}>
-                <Text style={[GX_TYPE.titleLarge, { color: isCurrent(track) ? PLAYING_ACCENT : '#FFFFFF' }]} numberOfLines={1}>{track.title}</Text>
-                <Text style={[GX_TYPE.bodyMedium, { color: 'rgba(255,255,255,0.72)' }]} numberOfLines={2}>{track.artist?.name}</Text>
-            </LinearGradient>
-        </TouchableScale>
-    );
+    // The newest handlers behind callbacks that never change, so the cards stay memoized.
+    const handlers = useRef({ playTrack, songMenu, navigation });
+    handlers.current = { playTrack, songMenu, navigation };
+    const openCard = useCallback((item: Track | Album) => {
+        const { playTrack: play, navigation: nav } = handlers.current;
+        if ('album' in item) { play(item); return; }
+        const album = item as Album & { ytBrowseId?: string };
+        nav.navigate('AlbumDetail', album.ytBrowseId
+            ? { ytPlaylistId: album.ytBrowseId, ytPlaylistData: { browseId: album.ytBrowseId, title: album.title, subtitle: album.artist?.name ?? '', thumbnail: album.cover } }
+            : { albumId: album.id, albumData: album });
+    }, []);
+    const openMenu = useCallback((item: Track | Album) => {
+        const { songMenu: menu, navigation: nav } = handlers.current;
+        if ('album' in item) menu({ kind: 'track', track: item }, nav);
+        else menu({ kind: 'album', album: item as Album }, nav);
+    }, []);
+    const renderCard = useCallback((item: Track | Album, currentId?: number) => (
+        <ShelfCard item={item} current={'album' in item && item.id === currentId} onPress={openCard} onLongPress={openMenu} c={c} />
+    ), [openCard, openMenu, c]);
+    const renderHeroCard = useCallback((item: Track | Album, currentId?: number) => (
+        <HeroCard track={item as Track} width={heroWidth} current={item.id === currentId} onPress={openCard} onLongPress={openMenu} c={c} />
+    ), [openCard, openMenu, c, heroWidth]);
 
     const shownShelves = useRef(new Set<string>());
     const renderShelf = ({ item }: { item: Shelf }) => {
@@ -240,9 +322,7 @@ export default function HomeScreen({ navigation }: any) {
         return (
             <Animated.View entering={fresh ? FadeIn.duration(280) : undefined} style={styles.shelf}>
                 {renderSectionHeader(item.title)}
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfRow}>
-                    {item.tracks ? item.tracks.map(track => renderShelfCard(track, item.key)) : (item.albums ?? []).map(album => renderAlbumCard(album, item.key))}
-                </ScrollView>
+                <CardRow items={item.tracks ?? item.albums ?? NO_ITEMS} cardWidth={SHELF_CARD_WIDTH} renderCard={renderCard} currentId={item.tracks ? currentTrack?.id : undefined} />
             </Animated.View>
         );
     };
@@ -305,9 +385,7 @@ export default function HomeScreen({ navigation }: any) {
                                     ))}
                                 </ScrollView>
                             ) : (
-                                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfRow}>
-                                    {recentTracks.map(track => renderHeroCard(track, 'recent-hero'))}
-                                </ScrollView>
+                                <CardRow items={recentTracks} cardWidth={heroWidth} renderCard={renderHeroCard} currentId={currentTrack?.id} />
                             )}
                         </View>
                     )}
@@ -315,18 +393,14 @@ export default function HomeScreen({ navigation }: any) {
                     {heroShelf?.tracks ? (
                         <Animated.View entering={appSettings().reduceAnimation ? undefined : FadeIn.duration(280)} style={styles.shelf}>
                             {renderSectionHeader(heroShelf.title)}
-                            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.shelfRow}>
-                                {heroShelf.tracks.slice(0, 10).map(track => renderHeroCard(track, 'hero'))}
-                            </ScrollView>
+                            <CardRow items={heroTracks} cardWidth={heroWidth} renderCard={renderHeroCard} currentId={currentTrack?.id} />
                         </Animated.View>
                     ) : failed ? (
                         <View style={styles.messageState}>
                             <Text style={[GX_TYPE.titleMedium, { color: c.onBackground }]}>Couldn't load your music</Text>
-                            <TouchableScale onPress={loadHome} accessibilityRole="button" accessibilityLabel="Retry loading music">
-                                <Text style={[GX_TYPE.titleMedium, styles.retry, { color: ACCENT_RED }]}>Retry</Text>
-                            </TouchableScale>
+                            <Button label="Retry" icon="refresh" variant="secondary" size="medium" onPress={loadHome} accessibilityLabel="Retry loading music" style={styles.retry} />
                         </View>
-                    ) : (
+                    ) : (pending > 0 || shelves.length === 0) && (
                         <SkeletonPulse>
                             <View style={styles.shelf} accessibilityRole="progressbar" accessibilityLabel="Loading music">
                                 <View style={[styles.skeletonHeader, skeletonBlock]} />
@@ -360,13 +434,16 @@ const styles = StyleSheet.create({
     sectionTitle: {},
     sectionHeader: { paddingHorizontal: PAGE_GUTTER, paddingVertical: 10, flexDirection: 'row', alignItems: 'center' },
     viewToggle: { width: 32, height: 32, borderRadius: 16, marginLeft: 8, alignItems: 'center', justifyContent: 'center' },
-    shelfRow: { paddingHorizontal: PAGE_GUTTER, gap: 14, flexDirection: 'row' },
+    shelfRow: { paddingHorizontal: PAGE_GUTTER, gap: SHELF_GAP, flexDirection: 'row' },
+    cardRow: { paddingHorizontal: PAGE_GUTTER },
+    cardSeparator: { width: SHELF_GAP },
     recentRow: { gap: 12 },
     shelfCard: { width: SHELF_CARD_WIDTH },
-    shelfArt: { width: '100%', aspectRatio: 1, borderRadius: 12, borderWidth: 1, overflow: 'hidden' },
+    shelfArt: { width: '100%', aspectRatio: 1, borderRadius: 12, borderWidth: 1 },
     shelfTitle: { marginTop: 10 },
-    heroCard: { aspectRatio: HERO_CARD_RATIO, borderRadius: 18, borderWidth: 1, overflow: 'hidden', justifyContent: 'flex-end' },
-    heroCaption: { paddingHorizontal: 16, paddingTop: 34, paddingBottom: 14 },
+    heroCard: { aspectRatio: HERO_CARD_RATIO, borderRadius: 18, justifyContent: 'flex-end' },
+    heroArt: { borderRadius: 18, borderWidth: 1 },
+    heroCaption: { borderBottomLeftRadius: 18, borderBottomRightRadius: 18, paddingHorizontal: 16, paddingTop: 34, paddingBottom: 14 },
     compactRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 4, gap: 12 },
     compactArt: { width: 48, height: 48, borderRadius: 7, borderWidth: 1 },
     messageState: { padding: 32, alignItems: 'center' },

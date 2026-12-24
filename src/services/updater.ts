@@ -4,11 +4,11 @@ import RNFS from 'react-native-fs';
 
 // Current app version. MUST match android/app/build.gradle versionName.
 // The updater compares this against the latest GitHub release tag.
-export const APP_VERSION = '1.0.42';
+export const APP_VERSION = '1.0.43';
 
 // GitHub repo that hosts release APKs.
-const REPO = 'Swotboysandy/groovix_release';
-const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+export const RELEASE_REPO = 'Swotboysandy/groovix_release';
+const LATEST_RELEASE_API = `https://api.github.com/repos/${RELEASE_REPO}/releases/latest`;
 const UPDATE_CACHE_KEY = 'groovix:last-update-info';
 const UPDATE_CHECK_TIMEOUT_MS = 4_000;
 

@@ -1,33 +1,43 @@
 // Google sign-in and the signed-in user's YouTube data, through the official
 // YouTube Data API v3 (read-only). Videos are matched onto playable songs the
 // same way YouTube Music recommendations are.
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GoogleSignin, isErrorWithCode, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
 import type { Track } from '../types';
 import { mapConcurrent } from './asyncTools';
 import { matchTrack, type YtSong } from './ytmusic';
 
 const YOUTUBE_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+const YOUTUBE_CONNECTED_KEY = '@groovix_youtube_connected';
 const API = 'https://www.googleapis.com/youtube/v3';
 const MAX_PAGES = 4;
 
-export type YouTubeUser = { name: string; email: string; photo?: string | null };
+export type YouTubeUser = { name: string; email: string; photo?: string | null; youtube: boolean };
 export type YouTubePlaylist = { id: string; title: string; thumbnail?: string; count: number };
 
-let configured = false;
-function configure() {
-    if (configured) return;
+// Signing in asks for name and email only. Google caps unverified apps at 100
+// people for YouTube access, so that is asked for separately, when wanted.
+let configured: Promise<void> | null = null;
+function configure(): Promise<void> {
     // The Android OAuth client is picked by package name + signing SHA-1.
-    GoogleSignin.configure({ scopes: [YOUTUBE_SCOPE] });
-    configured = true;
+    configured ??= AsyncStorage.getItem(YOUTUBE_CONNECTED_KEY).catch(() => null)
+        .then(connected => GoogleSignin.configure({ scopes: connected ? [YOUTUBE_SCOPE] : [] }));
+    return configured;
 }
 
-function toUser(data: { user: { name: string | null; email: string; photo: string | null } }): YouTubeUser {
-    return { name: data.user.name || data.user.email, email: data.user.email, photo: data.user.photo };
+async function rememberYouTube(connected: boolean) {
+    await (connected ? AsyncStorage.setItem(YOUTUBE_CONNECTED_KEY, '1') : AsyncStorage.removeItem(YOUTUBE_CONNECTED_KEY)).catch(() => {});
+    configured = null;
+    await configure();
+}
+
+function toUser(data: { scopes: string[]; user: { name: string | null; email: string; photo: string | null } }): YouTubeUser {
+    return { name: data.user.name || data.user.email, email: data.user.email, photo: data.user.photo, youtube: data.scopes.includes(YOUTUBE_SCOPE) };
 }
 
 /** The signed-in account, restored silently on app start; null when signed out. */
 export async function currentYouTubeUser(): Promise<YouTubeUser | null> {
-    configure();
+    await configure();
     const cached = GoogleSignin.getCurrentUser();
     if (cached) return toUser(cached);
     if (!GoogleSignin.hasPreviousSignIn()) return null;
@@ -37,20 +47,27 @@ export async function currentYouTubeUser(): Promise<YouTubeUser | null> {
 
 /** Interactive sign-in. Returns null when the user cancels. */
 export async function signInWithGoogle(): Promise<YouTubeUser | null> {
-    configure();
+    await configure();
     await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
     try {
         const response = await GoogleSignin.signIn();
         if (!isSuccessResponse(response)) return null;
-        if (!response.data.scopes.includes(YOUTUBE_SCOPE)) {
-            const granted = await GoogleSignin.addScopes({ scopes: [YOUTUBE_SCOPE] });
-            if (!granted || !isSuccessResponse(granted)) return null;
-        }
         return toUser(response.data);
     } catch (error) {
         if (isErrorWithCode(error) && (error.code === statusCodes.SIGN_IN_CANCELLED || error.code === statusCodes.IN_PROGRESS)) return null;
         throw error;
     }
+}
+
+/** Asks the signed-in account for read access to its YouTube data. Returns null when not granted. */
+export async function connectYouTube(): Promise<YouTubeUser | null> {
+    await configure();
+    const granted = await GoogleSignin.addScopes({ scopes: [YOUTUBE_SCOPE] });
+    if (!granted || !isSuccessResponse(granted)) return null;
+    await rememberYouTube(true);
+    const refreshed = await GoogleSignin.signInSilently().catch(() => null);
+    const user = toUser(refreshed && refreshed.type === 'success' ? refreshed.data : granted.data);
+    return user.youtube ? user : null;
 }
 
 /** A current access token for the signed-in account, as proof of a Google sign-in; null when signed out. */
@@ -66,13 +83,14 @@ export async function googleAccessToken(): Promise<string | null> {
 
 /** Signs out and revokes Groovix's access to the account. */
 export async function signOutOfGoogle(): Promise<void> {
-    configure();
+    await configure();
     await GoogleSignin.revokeAccess().catch(() => {});
     await GoogleSignin.signOut().catch(() => {});
+    await rememberYouTube(false);
 }
 
 async function call(path: string, params: Record<string, string>, retried = false): Promise<any> {
-    configure();
+    await configure();
     const { accessToken } = await GoogleSignin.getTokens();
     const query = new URLSearchParams(params).toString();
     const response = await fetch(`${API}/${path}?${query}`, { headers: { Authorization: `Bearer ${accessToken}` } });

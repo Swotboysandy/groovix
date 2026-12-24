@@ -1,6 +1,6 @@
 // InlineQueue: "Queue" heading, then Now Playing, Next in
 // queue (drag to reorder, remove) and the AutoPlay section of radio picks.
-import React, { useRef, useState } from 'react';
+import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, FlatList, Image, PanResponder, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
@@ -8,10 +8,10 @@ import { API } from '../api';
 import type { Track } from '../types';
 import { GX_TYPE } from '../theme/groovix';
 
-const ROW_HEIGHT = 56;
+const ROW_HEIGHT = 64;
 
 type Row =
-    | { kind: 'heading'; key: string; title: string; trailing?: 'clear' }
+    | { kind: 'heading'; key: string; title: string }
     | { kind: 'autoplay'; key: string; hasTracks: boolean }
     | { kind: 'track'; key: string; track: Track; section: 'history' | 'now' | 'user' | 'autoplay'; index: number };
 
@@ -20,6 +20,8 @@ type Props = {
     isPlaying: boolean;
     queue: Track[];
     upNext: Track[];
+    autoplayEnabled: boolean;
+    loadingRecommendations: boolean;
     onJumpTo: (upNextIndex: number) => void;
     onRemove: (queueIndex: number) => void;
     onMove: (from: number, to: number) => void;
@@ -67,53 +69,68 @@ function QueueRow({ track, isCurrent, isPlaying, onPress, onRemove, dragHandlers
     );
 }
 
-export default function QueuePanel({ current, isPlaying, queue, upNext, onJumpTo, onRemove, onMove, onClear, onSkipCurrent, history, onPlayHistory, onLoadMore }: Props) {
-    const autoplay = upNext.slice(queue.length);
-    const [dragging, setDragging] = useState<number | null>(null);
-    const dragY = useRef(new Animated.Value(0)).current;
-    const target = useRef<number | null>(null);
-
-    // One responder per user-queue row's handle; the row follows the finger and
-    // lands on whichever slot it is released over.
-    const handlersFor = (index: number) => PanResponder.create({
+const DraggableQueueRow = memo(function DraggableQueueRow({ track, index, count, held, dragY, onDrag, onDragEnd, onMove, onJumpTo, onRemove }: {
+    track: Track; index: number; count: number; held: boolean; dragY: Animated.Value;
+    onDrag: (index: number) => void; onDragEnd: () => void;
+    onMove: Props['onMove']; onJumpTo: Props['onJumpTo']; onRemove: Props['onRemove'];
+}) {
+    const target = useRef(index);
+    const handlers = useMemo(() => PanResponder.create({
         onStartShouldSetPanResponder: () => true,
         onMoveShouldSetPanResponder: () => true,
         onPanResponderTerminationRequest: () => false,
-        onPanResponderGrant: () => { setDragging(index); target.current = index; dragY.setValue(0); },
+        onPanResponderGrant: () => { target.current = index; dragY.setValue(0); onDrag(index); },
         onPanResponderMove: (_, gesture) => {
             dragY.setValue(gesture.dy);
-            target.current = Math.max(0, Math.min(queue.length - 1, index + Math.round(gesture.dy / ROW_HEIGHT)));
+            target.current = Math.max(0, Math.min(count - 1, index + Math.round(gesture.dy / ROW_HEIGHT)));
         },
         onPanResponderRelease: () => {
-            if (target.current !== null && target.current !== index) onMove(index, target.current);
-            setDragging(null);
-            target.current = null;
+            if (target.current !== index) onMove(index, target.current);
+            onDragEnd();
         },
-        onPanResponderTerminate: () => { setDragging(null); target.current = null; },
-    }).panHandlers;
+        onPanResponderTerminate: onDragEnd,
+    }).panHandlers, [count, dragY, index, onDrag, onDragEnd, onMove]);
+    return (
+        <Animated.View style={held ? [styles.heldRow, { transform: [{ translateY: dragY }] }] : undefined}>
+            <QueueRow track={track} isCurrent={false} onPress={() => onJumpTo(index)} onRemove={() => onRemove(index)} dragHandlers={handlers} lifted={held} />
+        </Animated.View>
+    );
+});
 
-    const played = (history ?? []).slice(0, 25).reverse();
-    const rows: Row[] = [
-        ...(played.length ? [{ kind: 'heading', key: 'h-history', title: 'History' } as Row] : []),
-        ...played.map((track, index): Row => ({ kind: 'track', key: `history-${track.id}-${index}`, track, section: 'history', index })),
-        { kind: 'heading', key: 'h-now', title: 'Now playing' },
-        { kind: 'track', key: `now-${current.id}`, track: current, section: 'now', index: -1 },
-        ...(queue.length ? [{ kind: 'heading', key: 'h-user', title: 'Next in queue', trailing: 'clear' } as Row] : []),
-        ...queue.map((track, index): Row => ({ kind: 'track', key: `user-${track.id}-${index}`, track, section: 'user', index })),
-        { kind: 'autoplay', key: 'h-autoplay', hasTracks: autoplay.length > 0 },
-        ...autoplay.map((track, index): Row => ({ kind: 'track', key: `auto-${track.id}-${index}`, track, section: 'autoplay', index })),
-    ];
+function trackRows(tracks: Track[], section: 'history' | 'user' | 'autoplay'): Row[] {
+    const occurrences = new Map<number, number>();
+    return tracks.map((track, index) => {
+        const occurrence = occurrences.get(track.id) ?? 0;
+        occurrences.set(track.id, occurrence + 1);
+        return { kind: 'track', key: `${section}-${track.id}-${occurrence}`, section, track, index };
+    });
+}
+
+const QueuePanel = memo(function QueuePanel({ current, isPlaying, queue, upNext, autoplayEnabled, loadingRecommendations, onJumpTo, onRemove, onMove, onClear, onSkipCurrent, history, onPlayHistory, onLoadMore }: Props) {
+    const [dragging, setDragging] = useState<number | null>(null);
+    const dragY = useRef(new Animated.Value(0)).current;
+    const endDrag = useCallback(() => setDragging(null), []);
+
+    const rows = useMemo<Row[]>(() => {
+        const played = (history ?? []).slice(0, 25).reverse();
+        const autoplay = autoplayEnabled ? upNext.slice(queue.length) : [];
+        return [
+            ...(played.length ? [{ kind: 'heading', key: 'h-history', title: 'History' } as const] : []),
+            ...trackRows(played, 'history'),
+            { kind: 'heading', key: 'h-now', title: 'Now playing' },
+            { kind: 'track', key: `now-${current.id}`, track: current, section: 'now', index: -1 },
+            ...(queue.length ? [{ kind: 'heading', key: 'h-user', title: 'Next in queue' } as const] : []),
+            ...trackRows(queue, 'user'),
+            ...(autoplayEnabled ? [{ kind: 'autoplay', key: 'h-autoplay', hasTracks: autoplay.length > 0 } as const] : []),
+            ...trackRows(autoplay, 'autoplay'),
+        ];
+    }, [autoplayEnabled, current, history, queue, upNext]);
 
     const renderRow = ({ item }: { item: Row }) => {
         if (item.kind === 'heading') {
             return (
                 <View style={[styles.heading, item.key === rows[0]?.key ? styles.headingFirst : null]}>
                     <Text style={[GX_TYPE.titleMedium, styles.headingText]}>{item.title}</Text>
-                    {item.trailing === 'clear' && (
-                        <TouchableOpacity onPress={onClear} style={styles.clear} accessibilityRole="button" accessibilityLabel="Clear queue">
-                            <Text style={[GX_TYPE.labelMedium, styles.clearText]}>Clear</Text>
-                        </TouchableOpacity>
-                    )}
                 </View>
             );
         }
@@ -123,7 +140,7 @@ export default function QueuePanel({ current, isPlaying, queue, upNext, onJumpTo
                     <Ionicons name="infinite" size={26} color="#FFFFFF" />
                     <View style={styles.autoplayCopy}>
                         <Text style={[GX_TYPE.titleMedium, styles.white]}>AutoPlay</Text>
-                        <Text style={[GX_TYPE.bodyMedium, styles.artist]}>{item.hasTracks ? 'Similar music, selected to play next' : 'Similar music will keep playing'}</Text>
+                        <Text style={[GX_TYPE.bodyMedium, styles.artist]}>{item.hasTracks ? 'Similar music, selected to play next' : loadingRecommendations ? 'Finding similar songs…' : 'No similar songs queued'}</Text>
                     </View>
                 </View>
             );
@@ -131,20 +148,22 @@ export default function QueuePanel({ current, isPlaying, queue, upNext, onJumpTo
         if (item.section === 'history') return <QueueRow track={item.track} isCurrent={false} onPress={onPlayHistory ? () => onPlayHistory(item.track) : undefined} />;
         if (item.section === 'now') return <QueueRow track={item.track} isCurrent isPlaying={isPlaying} onRemove={onSkipCurrent} />;
         if (item.section === 'user') {
-            const held = dragging === item.index;
-            const row = (
-                <QueueRow
+            return (
+                <DraggableQueueRow
                     track={item.track}
-                    isCurrent={false}
-                    onPress={() => onJumpTo(item.index)}
-                    onRemove={() => onRemove(item.index)}
-                    dragHandlers={handlersFor(item.index)}
-                    lifted={held}
+                    index={item.index}
+                    count={queue.length}
+                    held={dragging === item.index}
+                    dragY={dragY}
+                    onDrag={setDragging}
+                    onDragEnd={endDrag}
+                    onMove={onMove}
+                    onJumpTo={onJumpTo}
+                    onRemove={onRemove}
                 />
             );
-            return held ? <Animated.View style={[styles.heldRow, { transform: [{ translateY: dragY }] }]}>{row}</Animated.View> : row;
         }
-        return <QueueRow track={item.track} isCurrent={false} onPress={() => onJumpTo(queue.length + item.index)} dragHandlers={{}} />;
+        return <QueueRow track={item.track} isCurrent={false} onPress={() => onJumpTo(queue.length + item.index)} />;
     };
 
     return (
@@ -162,9 +181,17 @@ export default function QueuePanel({ current, isPlaying, queue, upNext, onJumpTo
                 keyExtractor={item => item.key}
                 renderItem={renderRow}
                 scrollEnabled={dragging === null}
-                onEndReached={onLoadMore}
-                onEndReachedThreshold={1.5}
-                ListFooterComponent={onLoadMore && autoplay.length > 0 ? <ActivityIndicator style={styles.more} color="rgba(255,255,255,0.6)" /> : null}
+                onEndReached={autoplayEnabled && dragging === null ? onLoadMore : undefined}
+                onEndReachedThreshold={0.6}
+                ListFooterComponent={autoplayEnabled ? (
+                    <View style={styles.more}>
+                        {loadingRecommendations ? <ActivityIndicator color="rgba(255,255,255,0.6)" /> : upNext.length === queue.length && onLoadMore ? (
+                            <TouchableOpacity onPress={onLoadMore} accessibilityRole="button">
+                                <Text style={[GX_TYPE.labelMedium, styles.white]}>Find similar songs</Text>
+                            </TouchableOpacity>
+                        ) : null}
+                    </View>
+                ) : null}
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={styles.list}
                 initialNumToRender={14}
@@ -172,7 +199,9 @@ export default function QueuePanel({ current, isPlaying, queue, upNext, onJumpTo
             />
         </View>
     );
-}
+});
+
+export default QueuePanel;
 
 const styles = StyleSheet.create({
     root: { flex: 1 },
@@ -195,6 +224,6 @@ const styles = StyleSheet.create({
     copy: { flex: 1, minWidth: 0, marginLeft: 16 },
     artist: { color: 'rgba(255,255,255,0.55)' },
     nowGlyph: { marginRight: 18 },
-    more: { paddingVertical: 18 },
+    more: { height: 40, alignItems: 'center', justifyContent: 'center' },
     remove: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
 });

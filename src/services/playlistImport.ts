@@ -157,18 +157,27 @@ async function readJioSaavn(url: string): Promise<SourcePlaylist> {
     if (!token) throw new Error('This is not a JioSaavn playlist link.');
     const tracks: SourceTrack[] = [];
     let title = 'JioSaavn playlist'; let cover = '';
+    let total: number | undefined;
+    let rawTrackCount = 0;
+    const seenPages = new Set<string>();
     for (let page = 1; page <= 10; page += 1) {
         const api = `https://www.jiosaavn.com/api.php?__call=webapi.get&token=${encodeURIComponent(token)}&type=playlist&p=${page}&n=100&includeMetaTags=0&ctx=web6dot0&api_version=4&_format=json&_marker=0`;
         const data = JSON.parse(await fetchText(api));
         if (page === 1) { title = decode(data?.title || title); cover = data?.image || ''; }
         const list: any[] = Array.isArray(data?.list) ? data.list : [];
+        if (!list.length) break;
+        const signature = JSON.stringify(list.map(song => song?.id ?? [song?.title, song?.subtitle, song?.more_info?.duration]));
+        if (seenPages.has(signature)) break;
+        seenPages.add(signature);
+        rawTrackCount += list.length;
         list.forEach(song => {
             const artists = song?.more_info?.artistMap?.primary_artists;
             const artist = Array.isArray(artists) && artists.length ? artists.map((a: any) => decode(a.name)).join(', ') : decode(song?.subtitle || '');
             if (song?.title && artist) tracks.push({ title: decode(song.title), artist, duration: Number(song?.more_info?.duration) || undefined });
         });
-        const total = Number(data?.list_count) || 0;
-        if (list.length === 0 || tracks.length >= total) break;
+        const reportedTotal = Number(data?.list_count);
+        if (Number.isSafeInteger(reportedTotal) && reportedTotal > 0) total = reportedTotal;
+        if (total !== undefined && rawTrackCount >= total) break;
     }
     return { title, cover: cover.replace(/150x150/, '500x500'), tracks };
 }
@@ -212,7 +221,7 @@ function platformFor(url: string): PlaylistPlatform {
     if (host === 'music.apple.com') return 'apple';
     if (['tidal.com', 'www.tidal.com', 'listen.tidal.com'].includes(host)) return 'tidal';
     if (host === 'www.jiosaavn.com' || host === 'jiosaavn.com') return 'jiosaavn';
-    if (host.endsWith('deezer.com') || host === 'deezer.page.link') return 'deezer';
+    if (host === 'deezer.com' || host.endsWith('.deezer.com') || host === 'deezer.page.link') return 'deezer';
     if (host.includes('amazon.')) throw new Error("Amazon Music doesn't share its playlist songs publicly, so it can't be imported from a link yet.");
     throw new Error('Paste a Spotify, YouTube Music, YouTube, Apple Music, JioSaavn, Deezer or TIDAL playlist link.');
 }

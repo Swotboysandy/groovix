@@ -3,12 +3,15 @@ import { View, Text, Image, StyleSheet, Dimensions } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { usePlayer } from '../context/PlayerContext';
 import { API } from '../api';
+import { usePlaybackTime } from '../services/playbackClock';
 import TouchableScale from './TouchableScale';
 
 const { width } = Dimensions.get('window');
 
 export default function MiniPlayer({ onPress }: { onPress: () => void }) {
-    const { currentTrack, isPlaying, togglePlayPause, currentTime, duration } = usePlayer();
+    const { currentTrack, isPlaying, togglePlayPause, duration } = usePlayer();
+
+    const currentTime = usePlaybackTime();
 
     if (!currentTrack) return null;
 
@@ -72,7 +75,7 @@ const styles = StyleSheet.create({
     },
     progressFill: {
         height: 2,
-        backgroundColor: '#fa2d48',
+        backgroundColor: '#FA2D48',
     },
     content: {
         flexDirection: 'row',

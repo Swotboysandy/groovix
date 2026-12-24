@@ -37,7 +37,7 @@ const styles = StyleSheet.create({
     },
     text: {
         color: '#ff7183',
-        fontFamily: 'Inter-Bold',
+        fontFamily: 'SFProDisplay-Bold',
         fontSize: 9,
     },
 });

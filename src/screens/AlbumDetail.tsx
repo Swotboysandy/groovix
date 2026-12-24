@@ -13,14 +13,15 @@ import { getListeningProfile } from '../store/listeningProfile';
 import { likedTracks, playlistTracks } from '../services/youtubeAccount';
 import { API } from '../api';
 import type { Album, Artist, Playlist, Track } from '../types';
-import { usePlayer } from '../context/PlayerContext';
+import { usePlayerSummary } from '../context/PlayerContext';
 import { useTheme } from '../context/ThemeContext';
 import SkeletonPulse from '../components/SkeletonPulse';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
 import { useSongMenu } from '../components/SongMenu';
+import Button from '../components/Button';
 import { BackCircle, glassStyles } from '../components/GlassHeader';
 import { playlistSongs, musicBrowse, youtubeBrowseParams, youtubeTrack, type YtPlaylist } from '../services/ytmusic';
-import { GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH, trackColumnWidth, type GXColors } from '../theme/groovix';
+import { ACCENT_FILL, ON_ACCENT, GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH, trackColumnWidth, type GXColors } from '../theme/groovix';
 
 const SLEEVE_FRACTION = 0.76;
 const SLEEVE_MAX_HEIGHT = 0.5;
@@ -50,7 +51,7 @@ type Params = {
 // Groovix shows Downloads and Liked songs as a release page with a glyph sleeve.
 const COLLECTIONS = {
     downloads: { title: 'Downloads', subtitle: 'Downloaded songs', icon: 'download' },
-    liked: { title: 'Liked songs', subtitle: 'Songs you starred', icon: 'star' },
+    liked: { title: 'Liked songs', subtitle: 'Songs you liked', icon: 'heart' },
     youtube: { title: 'Playlist', subtitle: 'From your YouTube', icon: 'youtube' },
     youtubeLiked: { title: 'Liked on YouTube', subtitle: 'Videos you liked, as songs', icon: 'thumb-up' },
 } as const;
@@ -87,13 +88,12 @@ function playtime(tracks: Track[]): string | null {
     return h > 0 ? `${h}h ${m}m` : `${Math.max(1, m)} min`;
 }
 
-function CircleIconButton({ icon, label, onPress, size, enabled = true, c }: { icon: string; label: string; onPress: () => void; size: number; enabled?: boolean; c: GXColors }) {
+function CircleIconButton({ icon, label, onPress, size, c }: { icon: string; label: string; onPress: () => void; size: number; c: GXColors }) {
     return (
         <TouchableOpacity
-            disabled={!enabled}
             onPress={onPress}
             activeOpacity={0.75}
-            style={[styles.circleButton, { width: size, height: size, borderRadius: size / 2, opacity: enabled ? 1 : 0.38 }]}
+            style={[styles.circleButton, { width: size, height: size, borderRadius: size / 2 }]}
             accessibilityRole="button"
             accessibilityLabel={label}
         >
@@ -117,7 +117,7 @@ function SectionHeading({ title, c, onShowAll }: { title: string; c: GXColors; o
 
 export default function AlbumDetailScreen({ route, navigation }: any) {
     const params: Params = route.params || {};
-    const { playPlaylist, currentTrack } = usePlayer();
+    const { playPlaylist, currentTrack } = usePlayerSummary();
     const { colors, theme } = useTheme();
     useScreenStatusBar('light-content', colors.background);
     const c = theme === 'soundwave' ? GX_LIGHT : GX_DARK;
@@ -263,13 +263,13 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
     const credit = collection ? collection.subtitle : isArtist ? '' : isPlaylist ? (playlist?.creatorName || '') : (album?.artist?.name || album?.artists?.map(a => a.name).join(', ') || '');
     const meta = useMemo(() => {
         if (isArtist) return '';
-        if (collection) return tracks.length ? `${tracks.length} ${tracks.length === 1 ? 'Track' : 'Tracks'}` : '';
+        if (collection) return tracks.length ? `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}` : '';
         const count = tracks.length || (isPlaylist ? playlist?.numberOfTracks : album?.numberOfTracks) || 0;
         const kind = isPlaylist ? 'Playlist' : count > 0 && count <= 3 ? 'Single' : count <= 6 ? 'EP' : 'Album';
         const parts = [kind];
         const year = album?.releaseDate?.slice(0, 4);
         if (!isPlaylist && year) parts.push(year);
-        if (count) parts.push(`${count} ${count === 1 ? 'Track' : 'Tracks'}`);
+        if (count) parts.push(`${count} ${count === 1 ? 'song' : 'songs'}`);
         const time = playtime(tracks);
         if (time) parts.push(time);
         return parts.join(' · ');
@@ -364,7 +364,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                 {isArtist && tintArt && (
                     <View style={[styles.pageBackground, { height: artHeight }]} pointerEvents="none">
                         <MaskedView style={StyleSheet.absoluteFill} maskElement={<LinearGradient colors={['#000000', '#000000', 'transparent']} locations={[0, 0.6, 1]} style={StyleSheet.absoluteFill} />}>
-                            <Image source={{ uri: tintArt.replace('/320x320', '/1280x1280') }} style={StyleSheet.absoluteFill} />
+                            <Image source={{ uri: art || tintArt.replace('/320x320', '/1280x1280') }} style={StyleSheet.absoluteFill} />
                         </MaskedView>
                     </View>
                 )}
@@ -374,13 +374,12 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                         <View style={{ height: artHeight + HEADER_DROP - ARTIST_HEADER_LIFT, justifyContent: 'flex-end' }}>
                             <Text style={[GX_TYPE.displayLarge, styles.artistName, { color: c.onBackground }]} numberOfLines={2}>{title}</Text>
                         </View>
-                        <View style={styles.artistActions}>
+                        {tracks.length > 0 && <View style={styles.artistActions}>
                             <CircleIconButton icon="shuffle" label="Shuffle" onPress={shuffle} size={ARTIST_SIDE_BUTTON} c={c} />
                             <TouchableOpacity style={styles.playCircle} onPress={() => play(0)} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel="Play">
-                                <Ionicons name="play" size={ARTIST_PLAY_BUTTON * 0.48} color="#000000" style={styles.playGlyph} />
+                                <Ionicons name="play" size={ARTIST_PLAY_BUTTON * 0.48} color={ON_ACCENT} style={styles.playGlyph} />
                             </TouchableOpacity>
-                            <CircleIconButton icon="star-outline" label="Follow" onPress={() => {}} size={ARTIST_SIDE_BUTTON} enabled={false} c={c} />
-                        </View>
+                        </View>}
                         {loading ? skeleton : (
                             <>
                                 {latest && (
@@ -389,7 +388,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                                         <View style={styles.rowCopy}>
                                             <Text style={[GX_TYPE.bodyLarge, styles.dim]} numberOfLines={1}>{[releaseKind(latest, singles), latest.releaseDate?.slice(0, 4)].filter(Boolean).join(' · ')}</Text>
                                             <Text style={[GX_TYPE.headlineMedium, styles.white]} numberOfLines={1}>{latest.title}</Text>
-                                            <Text style={[GX_TYPE.bodyLarge, styles.dim]} numberOfLines={1}>{`Recent ${releaseKind(latest, singles)}`}</Text>
+                                            <Text style={[GX_TYPE.bodyLarge, styles.dim]} numberOfLines={1}>Latest release</Text>
                                         </View>
                                     </TouchableOpacity>
                                 )}
@@ -424,13 +423,13 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                 ) : (
                     <>
                         {/* ReleaseHeader */}
-                        <View style={[styles.releaseHeader, { paddingTop: insets.top + 56 }]}>
+                        <View style={[styles.releaseHeader, { paddingTop: insets.top + 78 }]}>
                             <View style={[styles.sleeve, { width: sleeve, height: sleeve, backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]}>
                                 {art ? <Image source={{ uri: art }} style={StyleSheet.absoluteFill} /> : <MaterialCommunityIcons name={collection?.icon ?? 'music-note'} size={sleeve * 0.28} color="rgba(255,255,255,0.18)" />}
                             </View>
                             <Text style={[GX_TYPE.headlineMedium, styles.releaseTitle, { color: c.onBackground }]} numberOfLines={2}>{title}</Text>
                             {!!credit && (
-                                <TouchableOpacity disabled={!album?.artist?.id} onPress={() => openArtist(album?.artist?.id, album?.artist)} accessibilityRole="button">
+                                <TouchableOpacity disabled={!album?.artist?.id && !album?.artist?.ytBrowseId} onPress={() => openArtist(album?.artist?.id, album?.artist)} accessibilityRole="button">
                                     <Text style={[GX_TYPE.titleLarge, styles.credit, { color: 'rgba(255,255,255,0.72)' }]} numberOfLines={1}>{credit}</Text>
                                 </TouchableOpacity>
                             )}
@@ -438,11 +437,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                             {tracks.length > 0 && (
                                 <View style={styles.releaseActions}>
                                     <CircleIconButton icon="shuffle" label="Shuffle" onPress={shuffle} size={RELEASE_SIDE_BUTTON} c={c} />
-                                    <TouchableOpacity style={styles.playPill} onPress={() => play(0)} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel="Play">
-                                        <Ionicons name="play" size={18} color="#000000" />
-                                        <Text style={[GX_TYPE.titleMedium, styles.playPillText]}>Play</Text>
-                                    </TouchableOpacity>
-                                    <CircleIconButton icon="add" label="Add to library" onPress={() => {}} size={RELEASE_SIDE_BUTTON} enabled={false} c={c} />
+                                    <Button label="Play" icon="play" onPress={() => play(0)} style={styles.playPill} />
                                 </View>
                             )}
                         </View>
@@ -451,10 +446,9 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                         {albumShelf(`More by ${album?.artist?.name || 'this artist'}`, moreByArtist)}
                     </>
                 )}
+                {!loading && !loadError && !isArtist && tracks.length === 0 && <Text style={[GX_TYPE.bodyMedium, { color: 'rgba(255,255,255,0.72)', padding: PAGE_GUTTER, textAlign: 'center' }]}>{params.collection === 'downloads' ? 'Songs you download show up here' : params.collection === 'liked' ? 'Songs you like show up here' : 'No songs here yet'}</Text>}
                 {loadError && <Text accessibilityRole="alert" style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant, padding: PAGE_GUTTER }]}>{loadError}</Text>}
-                {!loading && browseContinuation && <TouchableOpacity onPress={loadMoreBrowse} disabled={loadingMore} accessibilityRole="button" style={{ padding: PAGE_GUTTER }}>
-                    <Text style={[GX_TYPE.bodyLarge, { color: c.onBackground }]}>{loadingMore ? 'Loading more…' : 'Load more songs'}</Text>
-                </TouchableOpacity>}
+                {!loading && browseContinuation && <Button label="Load more songs" variant="secondary" size="medium" onPress={loadMoreBrowse} loading={loadingMore} style={{ margin: PAGE_GUTTER }} />}
             </ScrollView>
 
             {/* Floating back button over the art */}
@@ -471,9 +465,9 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
             )}
             {collection && (
                 <View style={[glassStyles.capsule, styles.topCapsule, { top: insets.top + 6 }]}>
-                    <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => setReversed(r => !r)} accessibilityRole="button" accessibilityLabel="Sort">
+                    {tracks.length > 1 && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => setReversed(r => !r)} accessibilityRole="button" accessibilityLabel="Sort">
                         <Ionicons name="filter" size={24} color="#FFFFFF" />
-                    </TouchableOpacity>
+                    </TouchableOpacity>}
                     <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => navigation.navigate('Settings')} accessibilityRole="button" accessibilityLabel="Profile">
                         <View style={glassStyles.capsuleAvatar}><Ionicons name="person" size={20} color="rgba(255,255,255,0.8)" /></View>
                     </TouchableOpacity>
@@ -484,12 +478,12 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                     <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => navigation.navigate('Search' as never)} accessibilityRole="button" accessibilityLabel="Search">
                         <Ionicons name="search" size={24} color="#FFFFFF" />
                     </TouchableOpacity>
-                    <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => setReversed(r => !r)} accessibilityRole="button" accessibilityLabel="Sort">
+                    {tracks.length > 1 && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => setReversed(r => !r)} accessibilityRole="button" accessibilityLabel="Sort">
                         <Ionicons name="filter" size={24} color="#FFFFFF" />
-                    </TouchableOpacity>
-                    <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => album && songMenu({ kind: 'album', album }, navigation)} accessibilityRole="button" accessibilityLabel="More">
+                    </TouchableOpacity>}
+                    {album && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => songMenu({ kind: 'album', album }, navigation)} accessibilityRole="button" accessibilityLabel="More">
                         <Ionicons name="ellipsis-horizontal" size={24} color="#FFFFFF" />
-                    </TouchableOpacity>
+                    </TouchableOpacity>}
                 </View>
             )}
         </View>
@@ -520,11 +514,10 @@ const styles = StyleSheet.create({
     meta: { lineHeight: 20, textAlign: 'center', paddingHorizontal: HEADER_GUTTER, marginTop: 4 },
     releaseActions: { flexDirection: 'row', alignItems: 'center', gap: RELEASE_ACTION_GAP, width: '100%', maxWidth: 420, paddingHorizontal: HEADER_GUTTER, marginTop: 18 },
     circleButton: { alignItems: 'center', justifyContent: 'center', backgroundColor: `rgba(255,255,255,${LIGHT_FILL_ALPHA})`, borderWidth: 1, borderColor: `rgba(255,255,255,${EDGE_ALPHA})` },
-    playPill: { flex: 1, height: RELEASE_SIDE_BUTTON, borderRadius: RELEASE_SIDE_BUTTON / 2, backgroundColor: '#FFFFFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingHorizontal: 24 },
-    playPillText: { color: '#000000' },
+    playPill: { flex: 1, height: RELEASE_SIDE_BUTTON },
     artistName: { textAlign: 'center', paddingHorizontal: HEADER_GUTTER, paddingTop: 14, paddingBottom: 7 },
     artistActions: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: ARTIST_ACTION_GAP, paddingHorizontal: HEADER_GUTTER, marginTop: 8, marginBottom: 22 },
-    playCircle: { width: ARTIST_PLAY_BUTTON, height: ARTIST_PLAY_BUTTON, borderRadius: ARTIST_PLAY_BUTTON / 2, backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
+    playCircle: { width: ARTIST_PLAY_BUTTON, height: ARTIST_PLAY_BUTTON, borderRadius: ARTIST_PLAY_BUTTON / 2, backgroundColor: ACCENT_FILL, alignItems: 'center', justifyContent: 'center' },
     playGlyph: { marginLeft: 4 },
     sectionHeading: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: PAGE_GUTTER, paddingVertical: 10 },
     topSongs: { paddingHorizontal: PAGE_GUTTER, gap: 12 },

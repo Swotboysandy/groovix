@@ -10,17 +10,19 @@ import DraggableBottomSheet from '../components/DraggableBottomSheet';
 import { usePlayer } from '../context/PlayerContext';
 import { useResetApp } from '../context/AppContext';
 import { useAppDialog } from '../context/DialogContext';
+import Button from '../components/Button';
 import { useTheme } from '../context/ThemeContext';
 import { useJam } from '../context/JamContext';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
 import { BackBar } from '../components/GlassHeader';
 import { APP_VERSION } from '../services/updater';
+import { runningOta } from '../services/otaUpdates';
 import NetInfo from '@react-native-community/netinfo';
 import { updateAppSettings, useAppSettings, type AppSettings, type StreamSource } from '../store/appSettings';
 import { validateListenBrainzToken } from '../services/listenbrainz';
 import { BACKUP_PATH, exportData, importData } from '../services/backup';
 import { TRANSLATION_LANGUAGES } from '../services/lyricsTranslation';
-import { currentYouTubeUser, signInWithGoogle, signOutOfGoogle, type YouTubeUser } from '../services/youtubeAccount';
+import { connectYouTube, currentYouTubeUser, signInWithGoogle, signOutOfGoogle, type YouTubeUser } from '../services/youtubeAccount';
 import { LYRICS_SOURCES, type LyricsSourceId } from '../services/lyrics';
 import { clearPrefs, getPrefs, savePrefs, GENRE_LIST, type PlaybackQuality, type UserPrefs } from '../store/preferences';
 import { getUserProfile, type UserProfile } from '../store/userProfile';
@@ -107,6 +109,8 @@ export default function SettingsScreen({ navigation }: any) {
     const resetApp = useResetApp();
     const { showDialog } = useAppDialog();
     const [search, setSearch] = useState('');
+    const [otaId, setOtaId] = useState(0);
+    useEffect(() => { runningOta().then(setOtaId).catch(() => {}); }, []);
     const [prefs, setPrefs] = useState<UserPrefs | null>(null);
     const [profile, setProfile] = useState<UserProfile>({ displayName: 'My Library' });
     const [lyrics, setLyrics] = useState<LyricsSettings | null>(null);
@@ -173,9 +177,17 @@ export default function SettingsScreen({ navigation }: any) {
         }
     };
 
+    const connect = async () => {
+        setYtBusy(true);
+        const user = await connectYouTube().catch(() => null);
+        if (user) setYtUser(user);
+        else showDialog({ title: 'YouTube not connected', message: 'Google did not allow YouTube access for this account. Everything else in Groovix keeps working.', icon: 'logo-youtube', actions: [{ text: 'OK', tone: 'neutral' }] });
+        setYtBusy(false);
+    };
+
     const confirmSignOut = () => showDialog({
         title: 'Sign out of Google?',
-        message: 'Your YouTube playlists and likes will be removed from Groovix and its access to your account revoked.',
+        message: 'Groovix loses access to your account, and any YouTube playlists and likes are removed from it.',
         icon: 'log-out-outline',
         actions: [
             { text: 'Cancel', tone: 'neutral' },
@@ -256,13 +268,20 @@ export default function SettingsScreen({ navigation }: any) {
         {
             rows: [
                 { key: 'account', terms: 'account integrations profile name photo sign in', node: <SettingsRow icon="person" title="Account & integrations" subtitle={profile.displayName && profile.displayName !== 'My Library' ? profile.displayName : 'Not signed in'} onPress={() => navigation.navigate('Profile', { openEditProfile: true })} c={c} /> },
-                { key: 'youtube', terms: 'google youtube sign in account playlists login', node: <SettingsRow
-                    leading={<Ionicons name="logo-youtube" size={ICON_SIZE} color={c.onBackground} />}
-                    title={ytUser ? 'YouTube' : 'Sign in with Google'}
-                    subtitle={ytBusy ? 'Working…' : ytUser ? `${ytUser.email} · Tap to sign out` : 'Bring your YouTube playlists, likes and subscriptions'}
+                { key: 'google', terms: 'google sign in account login', node: <SettingsRow
+                    leading={<Ionicons name="logo-google" size={ICON_SIZE} color={c.onBackground} />}
+                    title={ytUser ? 'Google' : 'Sign in with Google'}
+                    subtitle={ytBusy ? 'Working…' : ytUser ? `${ytUser.email} · Tap to sign out` : 'Only asks for your name and email'}
                     onPress={ytBusy ? undefined : ytUser ? confirmSignOut : signIn}
                     c={c}
                 /> },
+                ...(ytUser && !ytUser.youtube ? [{ key: 'youtube', terms: 'youtube google playlists likes subscriptions connect', node: <SettingsRow
+                    leading={<Ionicons name="logo-youtube" size={ICON_SIZE} color={c.onBackground} />}
+                    title="Connect YouTube"
+                    subtitle="Bring your playlists, likes and subscriptions"
+                    onPress={ytBusy ? undefined : connect}
+                    c={c}
+                /> }] : []),
                 { key: 'listenbrainz', terms: 'listenbrainz scrobble scrobbling history account', node: <SettingsRow icon="radio-outline" title="ListenBrainz" subtitle={app.listenBrainzToken ? (lbUser ? `Scrobbling as ${lbUser}` : 'Connected') : 'Scrobble what you play'} onPress={() => setSheet('listenbrainz')} c={c} /> },
                 { key: 'jam', terms: 'jam listen together party friends sync', node: <SettingsRow icon="people" title="Listen together" subtitle={room ? `In a Jam · ${room.slug}` : 'Share a code and play the same music, in time'} onPress={() => navigation.navigate('Jam')} c={c} /> },
             ],
@@ -356,7 +375,7 @@ export default function SettingsScreen({ navigation }: any) {
         {
             header: 'About',
             rows: [
-                { key: 'version', terms: 'about version update', node: <SettingsRow icon="information-circle" title="Version" value={`v${APP_VERSION}`} c={c} /> },
+                { key: 'version', terms: 'about version update', node: <SettingsRow icon="information-circle" title="Version" value={`v${APP_VERSION}${otaId ? ` · update ${otaId}` : ''}`} c={c} /> },
             ],
         },
     ];
@@ -398,9 +417,7 @@ export default function SettingsScreen({ navigation }: any) {
                     <>
                         <View style={styles.groupSpacer} />
                         <View style={[styles.group, { backgroundColor: c.surfaceVariant }]}>
-                            <TouchableOpacity style={styles.destructive} onPress={confirmReset} accessibilityRole="button">
-                                <Text style={[GX_TYPE.bodyLarge, { color: '#FF453A' }]}>Reset profile & preferences</Text>
-                            </TouchableOpacity>
+                            <Button label="Reset profile and preferences" icon="refresh" variant="danger" onPress={confirmReset} style={styles.destructive} />
                         </View>
                     </>
                 )}
@@ -540,9 +557,7 @@ export default function SettingsScreen({ navigation }: any) {
                     <>
                         <Text style={[GX_TYPE.bodyMedium, styles.sheetBody, { color: c.onSurfaceVariant }]}>{lbUser ? `Scrobbling as ${lbUser}. A song counts once half of it, or four minutes, has played.` : 'Connected.'}</Text>
                         <View style={[styles.group, styles.sheetGroup, { backgroundColor: c.surfaceVariant }]}>
-                            <TouchableOpacity style={styles.destructive} onPress={() => { setApp({ listenBrainzToken: '' }); setSheet(null); }} accessibilityRole="button">
-                                <Text style={[GX_TYPE.bodyLarge, { color: '#FF453A' }]}>Disconnect</Text>
-                            </TouchableOpacity>
+                            <Button label="Disconnect" variant="danger" onPress={() => { setApp({ listenBrainzToken: '' }); setSheet(null); }} style={styles.destructive} />
                         </View>
                     </>
                 ) : (
@@ -552,9 +567,7 @@ export default function SettingsScreen({ navigation }: any) {
                             <TextInput value={lbToken} onChangeText={setLbToken} placeholder="User token" placeholderTextColor={c.onSurfaceVariant} autoCapitalize="none" autoCorrect={false} style={[GX_TYPE.bodyLarge, styles.searchInput, { color: c.onBackground }]} />
                         </View>
                         <View style={[styles.group, styles.sheetGroup, { backgroundColor: c.surfaceVariant }]}>
-                            <TouchableOpacity style={styles.destructive} disabled={lbBusy || !lbToken.trim()} onPress={saveListenBrainz} accessibilityRole="button">
-                                <Text style={[GX_TYPE.bodyLarge, { color: lbToken.trim() ? c.onBackground : c.onSurfaceVariant }]}>{lbBusy ? 'Checking…' : 'Connect'}</Text>
-                            </TouchableOpacity>
+                            <Button label="Connect" onPress={saveListenBrainz} disabled={!lbToken.trim()} loading={lbBusy} style={styles.destructive} />
                         </View>
                     </>
                 )}
@@ -573,8 +586,8 @@ const styles = StyleSheet.create({
     root: { flex: 1 },
     flex: { flex: 1 },
     content: { paddingBottom: 160 },
-    title: { paddingHorizontal: 20, paddingTop: 20, paddingBottom: 14 },
-    searchField: { height: 54, borderRadius: 14, marginHorizontal: 20, marginBottom: 4, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
+    title: { paddingHorizontal: GROUP_INSET, paddingTop: 20, paddingBottom: 14 },
+    searchField: { height: 54, borderRadius: 14, marginHorizontal: GROUP_INSET, marginBottom: 4, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
     searchInput: { flex: 1, padding: 0 },
     account: { marginHorizontal: GROUP_INSET, marginTop: 22, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12, flexDirection: 'row', alignItems: 'center' },
     avatar: { width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center' },
@@ -595,7 +608,7 @@ const styles = StyleSheet.create({
     segmentLabel: { marginLeft: ICON_GAP },
     segmented: { flexDirection: 'row', borderRadius: 10, padding: 4, gap: 2 },
     segment: { flex: 1, borderRadius: 8, paddingVertical: 9, alignItems: 'center' },
-    destructive: { paddingVertical: 15, alignItems: 'center' },
+    destructive: { margin: 12 },
     noMatch: { textAlign: 'center', paddingTop: 40 },
     sheet: { paddingHorizontal: 0, paddingBottom: 28 },
     tallSheet: { height: '82%' },

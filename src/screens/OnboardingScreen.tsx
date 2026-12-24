@@ -11,7 +11,7 @@ import LinearGradient from 'react-native-linear-gradient';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { GENRE_LIST, ARTIST_LIST, savePrefs } from '../store/preferences';
 import { getUserProfile, saveUserProfile } from '../store/userProfile';
-import { GX_TYPE } from '../theme/groovix';
+import { ACCENT_FILL, ON_ACCENT, GX_TYPE } from '../theme/groovix';
 
 interface Props { onDone: () => void; }
 
@@ -93,9 +93,9 @@ function PillButton({ label, onPress, primary, enabled = true, loading = false }
             accessibilityLabel={label}
             accessibilityState={{ disabled: !enabled }}
         >
-            <Animated.View style={[styles.pill, { backgroundColor: primary ? '#FFFFFF' : 'rgba(255,255,255,0.16)', opacity: enabled ? 1 : 0.4, transform: [{ scale }] }]}>
-                {loading ? <ActivityIndicator color={primary ? '#000000' : '#FFFFFF'} /> : (
-                    <Text style={[GX_TYPE.titleMedium, styles.pillText, { color: primary ? '#000000' : '#FFFFFF' }]} numberOfLines={1}>{label}</Text>
+            <Animated.View style={[styles.pill, { backgroundColor: primary ? ACCENT_FILL : 'rgba(255,255,255,0.16)', opacity: enabled ? 1 : 0.4, transform: [{ scale }] }]}>
+                {loading ? <ActivityIndicator color="#FFFFFF" /> : (
+                    <Text style={[GX_TYPE.titleMedium, styles.pillText, { color: ON_ACCENT }]} numberOfLines={1}>{label}</Text>
                 )}
             </Animated.View>
         </Pressable>
@@ -282,7 +282,7 @@ const styles = StyleSheet.create({
     chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, paddingVertical: 24 },
     chip: { flexDirection: 'row', alignItems: 'center', height: 44, borderRadius: 22, paddingHorizontal: 18 },
     chipCheck: { marginRight: 6 },
-    pill: { height: 56, borderRadius: 28, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
+    pill: { height: 52, borderRadius: 26, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
     pillText: { fontSize: 17, fontFamily: 'SFProDisplay-Bold' },
     back: { width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.16)', alignItems: 'center', justifyContent: 'center' },
     gap12: { height: 12 },

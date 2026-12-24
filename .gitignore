@@ -84,3 +84,6 @@ artifacts/
 server.mjs.remote_backup
 src/config/private.ts
 _server_deezer.mjs
+
+# OTA signing key: never commit
+keys/

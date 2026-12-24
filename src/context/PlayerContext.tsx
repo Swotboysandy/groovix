@@ -1,6 +1,7 @@
 import NetInfo from '@react-native-community/netinfo';
 import { appSettings, loadAppSettings, subscribeAppSettings } from '../store/appSettings';
 import { scrobbleIfHeard, sendNowPlaying } from '../services/listenbrainz';
+import { playbackClock } from '../services/playbackClock';
 import React, { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { DeviceEventEmitter, NativeModules, StyleSheet } from 'react-native';
 import Video, { VideoRef } from 'react-native-video';
@@ -47,11 +48,6 @@ async function youTubeStream(track: Track): Promise<StreamData | null> {
     }
 }
 
-/** Matches the next few YouTube songs ahead of time, so skipping to one is instant. */
-function prepareUpcoming(list: Track[]) {
-    list.slice(0, 3).forEach(track => { if (isYouTubeOnly(track)) void resolveYouTubeTrack(track).catch(() => null); });
-}
-
 /** Songs in a row that may fail before playback stops instead of skipping again. */
 const MAX_UNPLAYABLE_SKIPS = 4;
 
@@ -61,10 +57,20 @@ function notice(title: string, message: string, icon: string) {
 }
 /** Fresh-stream retries for a song that fails after it has started playing. */
 const MAX_MIDSONG_RETRIES = 2;
+/** A stream that moves nowhere for this long is dead: get a new one. */
+const STALL_TIMEOUT_MS = 12000;
 /** How long a stream fetched ahead of time is trusted (signed URLs expire). */
 const PREFETCH_TTL_MS = 4 * 60 * 1000;
+/** Near the end of a song, the next one's stream is fetched again if it is older than this. */
+const PREFETCH_REFRESH_AT_S = 60;
+const PREFETCH_REFRESH_AGE_MS = 2 * 60 * 1000;
+const RADIO_QUEUE_TARGET = 25;
+const RADIO_SEEDS_PER_REFILL = 3;
 
 export type StreamQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH' | 'LOW';
+
+/** A queued song's stream, fetched ahead of time. */
+type Prepared = { queued: Track; resolved: Track; quality: StreamQuality; at: number; data: StreamData };
 
 // Formats the REAL, ffprobe-verified format of what's actually playing into a short label
 // (e.g. "FLAC 16-bit/44.1kHz", "MP3 44.1kHz"). Returns null when the format isn't known
@@ -92,7 +98,6 @@ interface PlayerContextType {
     currentTrack: Track | null;
     isPlaying: boolean;
     isBuffering: boolean;
-    currentTime: number;
     duration: number;
     volume: number;
     quality: StreamQuality;
@@ -115,6 +120,7 @@ interface PlayerContextType {
     history: Track[];
     /** Adds the next related station to AutoPlay (endless list). */
     loadMoreUpNext: () => void;
+    isLoadingRecommendations: boolean;
     // Starts an item from the displayed Up Next list and preserves everything after it.
     playFromUpNext: (index: number) => void;
     addToQueue: (track: Track) => void;
@@ -149,7 +155,6 @@ const PlayerContext = createContext<PlayerContextType>({
     currentTrack: null,
     isPlaying: false,
     isBuffering: false,
-    currentTime: 0,
     duration: 0,
     volume: 0.7,
     quality: 'LOSSLESS',
@@ -165,6 +170,7 @@ const PlayerContext = createContext<PlayerContextType>({
     upNext: [],
     history: [],
     loadMoreUpNext: () => { },
+    isLoadingRecommendations: false,
     playFromUpNext: () => { },
     addToQueue: () => { },
     removeFromQueue: () => { },
@@ -183,15 +189,21 @@ const PlayerContext = createContext<PlayerContextType>({
 
 export const usePlayer = () => useContext(PlayerContext);
 
-type PlayerSummaryContextType = Pick<PlayerContextType, 'currentTrack' | 'isPlaying' | 'playTrack' | 'playFromUpNext' | 'addToQueue' | 'upNext'>;
+type PlayerSummaryContextType = Pick<PlayerContextType,
+    'currentTrack' | 'isPlaying' | 'quality' | 'playTrack' | 'playPlaylist' | 'togglePlayPause'
+    | 'setQuality' | 'addToQueue' | 'playNextInQueue'
+>;
 
 const PlayerSummaryContext = createContext<PlayerSummaryContextType>({
     currentTrack: null,
     isPlaying: false,
+    quality: 'LOSSLESS',
     playTrack: () => { },
-    playFromUpNext: () => { },
+    playPlaylist: () => { },
+    togglePlayPause: () => { },
+    setQuality: () => { },
     addToQueue: () => { },
-    upNext: [],
+    playNextInQueue: () => { },
 });
 
 // Screens that do not display live progress use this narrower context. This prevents
@@ -203,7 +215,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
     const [isPlaying, setIsPlaying] = useState(false);
     const [isBuffering, setIsBuffering] = useState(false);
-    const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
     const [volume, setVolumeState] = useState(0.7);
     const [quality, setQualityState] = useState<StreamQuality>('LOSSLESS');
@@ -219,6 +230,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const sessionSeenRef = useRef<Set<number>>(new Set());
     const [repeatMode, setRepeatMode] = useState<'off' | 'one' | 'all'>('off');
     const [shuffle, setShuffle] = useState(false);
+    const [autoplay, setAutoplay] = useState(() => appSettings().autoplay);
+    const [isLoadingRecommendations, setIsLoadingRecommendations] = useState(false);
 
     const currentTimeRef = useRef(0);
     const pendingSeekRef = useRef<number | null>(null);
@@ -226,8 +239,24 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const seekGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const streamRequestIdRef = useRef(0);
     // The next song's stream, fetched while the current one plays.
-    const prefetchRef = useRef<{ id: number; quality: string; at: number; data: StreamData } | null>(null);
-    const prefetchKeyRef = useRef<string | null>(null);
+    const prefetchRef = useRef<Prepared | null>(null);
+    const prefetchPendingRef = useRef<{ queued: Track; quality: StreamQuality; claimed: boolean; promise: Promise<Prepared | null> } | null>(null);
+    // The prepared stream of the song now starting, kept while a YouTube song is matched.
+    const carriedRef = useRef<Prepared | null>(null);
+    /** Hands over what was prepared for a queued song, joining the work if it is still running. */
+    const takePrepared = useCallback((track: Track): Promise<Prepared | null> | null => {
+        const cached = prefetchRef.current;
+        if (cached?.queued === track && Date.now() - cached.at < PREFETCH_TTL_MS) {
+            prefetchRef.current = null;
+            return Promise.resolve(cached);
+        }
+        const pending = prefetchPendingRef.current;
+        if (pending?.queued !== track || pending.quality !== qualityRef.current) return null;
+        pending.claimed = true;
+        prefetchPendingRef.current = null;
+        return pending.promise;
+    }, []);
+    const prefetchFailedRef = useRef<{ queued: Track; at: number } | null>(null);
     // The preference and the confirmed quality of this track are separate. A
     // per-track fallback must not silently downgrade the next track as well.
     const qualityRef = useRef<StreamQuality>('LOSSLESS');
@@ -236,6 +265,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // callbacks. Replacing a stream briefly reports "paused" while the new source loads;
     // that must not undo a play tap or leave a quality switch paused.
     const desiredPlayingRef = useRef(false);
+    const sourceLoadedRef = useRef(false);
     const streamReloadingRef = useRef(false);
     const streamReloadGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastTransportIntentAtRef = useRef(0);
@@ -275,7 +305,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const midSongRetriesRef = useRef(0);
     // Set at a song's natural end until the next stream loads.
     const endedRef = useRef(false);
-    const radioRequestRef = useRef<{ session: number; promise: Promise<Track[]> } | null>(null);
+    const radioGenerationRef = useRef(0);
+    const radioRequestRef = useRef<{ session: number; generation: number; promise: Promise<void> } | null>(null);
     const fallbackRequestRef = useRef<number | null>(null);
     const fallbackStageRef = useRef<'youtube' | 'other' | null>(null);
 
@@ -294,9 +325,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const setQualityRef = useRef<(q: StreamQuality) => void>(() => {});
     useEffect(() => {
         let onWifi = true;
+        let active = true;
+        let appliedQuality: StreamQuality | null = null;
         const apply = () => {
+            if (!active) return;
             const settings = appSettings();
-            setQualityRef.current(onWifi ? settings.qualityWifi : settings.qualityMobile);
+            const configuredQuality = onWifi ? settings.qualityWifi : settings.qualityMobile;
+            if (configuredQuality === appliedQuality) return;
+            appliedQuality = configuredQuality;
+            setQualityRef.current(configuredQuality);
         };
         const unsubscribeNet = NetInfo.addEventListener(state => {
             const wifi = state.type !== 'cellular';
@@ -304,20 +341,37 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         });
         NetInfo.fetch().then(state => { onWifi = state.type !== 'cellular'; return loadAppSettings(); }).then(apply).catch(() => {});
         const unsubscribeSettings = subscribeAppSettings(apply);
-        return () => { unsubscribeNet(); unsubscribeSettings(); };
+        return () => { active = false; unsubscribeNet(); unsubscribeSettings(); };
     }, []);
 
+    const clearRadioRequest = useCallback(() => {
+        if (!radioRequestRef.current) return;
+        radioRequestRef.current = null;
+        setIsLoadingRecommendations(false);
+    }, []);
     const syncUpNext = useCallback(() => {
-        const next = [...queueRef.current, ...autoQueueRef.current];
-        setUpNext(next);
-        prepareUpcoming(next);
+        setUpNext([...queueRef.current, ...autoQueueRef.current]);
     }, []);
     const syncQueue = useCallback((next: Track[]) => {
         queueRef.current = next;
         setQueue(next);
-        setUpNext([...next, ...autoQueueRef.current]);
-        prepareUpcoming([...next, ...autoQueueRef.current]);
-    }, []);
+        syncUpNext();
+    }, [syncUpNext]);
+    useEffect(() => {
+        let enabled = appSettings().autoplay;
+        setAutoplay(enabled);
+        return subscribeAppSettings(settings => {
+            if (enabled === settings.autoplay) return;
+            enabled = settings.autoplay;
+            radioGenerationRef.current += 1;
+            clearRadioRequest();
+            if (!enabled) {
+                autoQueueRef.current = [];
+                syncUpNext();
+            }
+            setAutoplay(enabled);
+        });
+    }, [clearRadioRequest, syncUpNext]);
     const rememberPlayed = useCallback((t: Track) => {
         const ids = trackIds(t);
         recentIdsRef.current = [...ids, ...recentIdsRef.current.filter(id => !ids.includes(id))].slice(0, 40);
@@ -332,14 +386,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const current = currentTrackRef.current;
         if (current && pickedTrackIdRef.current === current.id) {
             pickedTrackIdRef.current = null;
+            const session = playSessionRef.current;
+            const requestId = streamRequestIdRef.current;
+            const stillCurrent = () => session === playSessionRef.current && requestId === streamRequestIdRef.current;
             // No connection is not "song not found": say which it is.
             NetInfo.fetch().then(state => {
+                if (!stillCurrent()) return;
                 if (state.isConnected === false || state.isInternetReachable === false) {
                     notice('No internet connection', `Connect to the internet to play "${current.title}".`, 'cloud-offline-outline');
                 } else {
                     notice('Song not available', `"${current.title}" can't be played right now. Try another version of it.`, 'musical-notes-outline');
                 }
-            }).catch(() => notice('Song not available', `"${current.title}" can't be played right now.`, 'musical-notes-outline'));
+            }).catch(() => {
+                if (stillCurrent()) notice('Song not available', `"${current.title}" can't be played right now.`, 'musical-notes-outline');
+            });
             return false;
         }
         if (unplayableSkipsRef.current >= MAX_UNPLAYABLE_SKIPS) return false;
@@ -415,6 +475,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // Its own id, so a late answer from the stream it replaces can't win.
         requestId = ++streamRequestIdRef.current;
         fallbackRequestRef.current = requestId;
+        sourceLoadedRef.current = false;
         pendingSeekRef.current = currentTimeRef.current > 0 ? currentTimeRef.current : null;
         stopLucidaPoll();
         setLucidaProgress(null);
@@ -423,7 +484,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setVerifiedFormat(null);
         setIsBuffering(true);
         try {
-            const yt = skipYouTube ? null : await youTubeStream(track);
+            const ready = carriedRef.current ?? prefetchRef.current;
+            carriedRef.current = null;
+            const readyData = ready && ready.resolved.id === track.id && ready.resolved.ytVideoId === track.ytVideoId
+                && Date.now() - ready.at < PREFETCH_TTL_MS ? ready.data : null;
+            if (readyData && prefetchRef.current === ready) prefetchRef.current = null;
+            const yt = skipYouTube ? null : readyData ?? await youTubeStream(track);
             const data = yt ?? (await API.getFreeFallbackStream(track));
             if (requestId !== streamRequestIdRef.current) return;
             fallbackStageRef.current = yt ? 'youtube' : 'other';
@@ -451,6 +517,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const requestId = ++streamRequestIdRef.current;
         fallbackRequestRef.current = null;
         fallbackStageRef.current = null;
+        sourceLoadedRef.current = false;
         // Artwork must not hold downloaded/ready audio hostage for up to 1.8s.
         // Publish the stable local cover to the media session when it arrives.
         void prepareNotificationArtwork(track).then(artwork => {
@@ -483,10 +550,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             // "downloading" at zero bytes and then 500ing — it only ever added a
             // wait before failing, so it is gone rather than kept as a fallback.
             // Use the stream fetched ahead of time for this song when it's still fresh.
-            const ready = prefetchRef.current;
-            const data = ready && ready.id === track.id && ready.quality === q && Date.now() - ready.at < PREFETCH_TTL_MS
+            const carried = carriedRef.current;
+            carriedRef.current = null;
+            const ready = carried ?? await takePrepared(track);
+            if (requestId !== streamRequestIdRef.current) return;
+            const sameTrack = ready?.resolved.id === track.id && ready.resolved.source === track.source
+                && ready.resolved.providerId === track.providerId && ready.resolved.ytVideoId === track.ytVideoId;
+            const data = ready && sameTrack && ready.quality === q && Date.now() - ready.at < PREFETCH_TTL_MS
                 ? ready.data : await API.getTrackStreamData(track, q);
-            if (ready?.id === track.id) prefetchRef.current = null;
             if (requestId !== streamRequestIdRef.current) return;
             if (/^https?:\/\/.*\.mpd(?:\?|$)/i.test(data.url)) {
                 directTidalDashUrlRef.current = data.url;
@@ -517,7 +588,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 setIsPlaying(false);
             }
         }
-    }, [fallbackToDefaultSource, stopLucidaPoll, skipUnplayable]);
+    }, [fallbackToDefaultSource, stopLucidaPoll, skipUnplayable, takePrepared]);
 
     // Core "start playing this track". recordHistory=false when we're navigating *into*
     // history (previous button) or replaying (repeat-one), so we don't re-push and loop.
@@ -530,6 +601,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const startTrackRef = useRef<(track: Track, startAt?: number, recordHistory?: boolean, matched?: boolean) => void>(() => {});
 
     const startTrack = useCallback((track: Track, startAt: number = 0, recordHistory: boolean = true, matched: boolean = false) => {
+        endedRef.current = false;
+        if (!matched) carriedRef.current = null;
+        clearRadioRequest();
         // A YouTube song shows straight away and is matched to its playable
         // recording only now that it is about to play, as BitChord does.
         if (isYouTubeOnly(track) && !matched) {
@@ -537,21 +611,36 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             if (resolvingFromRef.current === undefined) resolvingFromRef.current = currentTrackRef.current;
             currentTrackRef.current = track;
             streamRequestIdRef.current += 1;
+            sourceLoadedRef.current = false;
             setCurrentTrack(track);
             desiredPlayingRef.current = true;
             setIsPlaying(true);
             setIsBuffering(true);
             setStreamUrl(null);
-            setCurrentTime(0);
+            playbackClock.set(startAt);
+            currentTimeRef.current = startAt;
+            pendingSeekRef.current = startAt > 0 ? startAt : null;
             setDuration(0);
-            resolveYouTubeTrack(track).catch(() => null).then(real => {
+            // Already matched ahead of time (or being matched now): use that.
+            const prepared = takePrepared(track);
+            const matching = prepared
+                ? prepared.then(got => {
+                    if (!got) return resolveYouTubeTrack(track);
+                    if (playSessionRef.current === session) carriedRef.current = got;
+                    return isYouTubeOnly(got.resolved) ? null : got.resolved;
+                })
+                : resolveYouTubeTrack(track);
+            matching.catch(() => null).then(real => {
                 if (playSessionRef.current !== session) return;
                 // No catalogue match: try the song through the free fallback sources.
                 // Keep the title, artist and cover that were tapped so the player doesn't
                 // flicker to the catalogue's wording; only the audio source changes.
                 const shown = real ? { ...real, title: track.title, artist: track.artist, coverUrl: track.coverUrl, album: { ...real.album, cover: track.album?.cover || real.album?.cover } } : { ...track };
                 if (pickedTrackIdRef.current === track.id) pickedTrackIdRef.current = shown.id;
-                startTrackRef.current(shown, startAt, recordHistory, true);
+                const shouldPlay = desiredPlayingRef.current;
+                startTrackRef.current(shown, pendingSeekRef.current ?? startAt, recordHistory, true);
+                desiredPlayingRef.current = shouldPlay;
+                setIsPlaying(shouldPlay);
             });
             return;
         }
@@ -580,7 +669,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         desiredPlayingRef.current = true;
         lastTransportIntentAtRef.current = Date.now();
         setIsPlaying(true);
-        setCurrentTime(startAt);
+        playbackClock.set(startAt);
         setDuration(0);
         previewRecoveryAttemptedRef.current = false;
         currentTimeRef.current = startAt;
@@ -592,7 +681,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         } else {
             fetchStream(track, qualityRef.current);
         }
-    }, [fetchStream, fallbackToDefaultSource, rememberPlayed]);
+    }, [clearRadioRequest, fetchStream, fallbackToDefaultSource, rememberPlayed, takePrepared]);
     startTrackRef.current = startTrack;
 
     const playTrack = useCallback((track: Track, startAt: number = 0) => {
@@ -609,7 +698,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         autoQueueRef.current = [];
         playlistRef.current = tracks.slice();
         unshuffledRef.current = null;
-        let rest = tracks.slice(startIndex + 1);
+        let rest = shuffleRef.current ? tracks.filter((_, index) => index !== startIndex) : tracks.slice(startIndex + 1);
         if (shuffleRef.current) {
             unshuffledRef.current = rest;
             rest = shuffled(rest);
@@ -620,28 +709,40 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const togglePlayPause = useCallback(() => {
         const next = !desiredPlayingRef.current;
+        if (next && endedRef.current && currentTrackRef.current) {
+            startTrack(currentTrackRef.current, 0, false);
+            return;
+        }
         desiredPlayingRef.current = next;
         lastTransportIntentAtRef.current = Date.now();
 
         // Send the transport command straight to the native player. Updating the
         // React state as well keeps every control and the Android media session in sync.
-        if (next) videoRef.current?.resume();
-        else videoRef.current?.pause();
+        if (next) {
+            if (sourceLoadedRef.current) videoRef.current?.resume();
+        } else {
+            videoRef.current?.pause();
+        }
         setIsPlaying(next);
-    }, []);
+    }, [startTrack]);
 
-    const seek = useCallback((time: number) => {
-        const target = Math.max(0, Math.min(time, duration > 0 ? duration : time));
+    const seek = useCallback((time: number, activeDuration = duration) => {
+        if (!currentTrackRef.current || !Number.isFinite(time)) return;
+        const target = Math.max(0, sourceLoadedRef.current && activeDuration > 0 ? Math.min(time, activeDuration) : time);
+        playbackClock.set(target);
+        currentTimeRef.current = target;
+        if (!sourceLoadedRef.current) {
+            pendingSeekRef.current = target;
+            return;
+        }
         seekInFlightRef.current = true;
         if (seekGuardTimerRef.current) clearTimeout(seekGuardTimerRef.current);
         videoRef.current?.seek(target);
-        setCurrentTime(target);
-        currentTimeRef.current = target;
-
         // Some containers do not emit onSeek. End the guard safely without allowing
         // a transient native pause to become the user's requested transport state.
         seekGuardTimerRef.current = setTimeout(() => {
             seekInFlightRef.current = false;
+            if (!sourceLoadedRef.current) return;
             const shouldPlay = desiredPlayingRef.current;
             lastTransportIntentAtRef.current = Date.now();
             setIsPlaying(shouldPlay);
@@ -657,10 +758,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const setQuality = useCallback((q: StreamQuality) => {
         if (q === qualityRef.current && q === resolvedQualityRef.current) return;
         const track = currentTrackRef.current;
-        // A downloaded file has one fixed encoded quality. Changing the streaming
-        // preference must not unload or restart that local file.
-        if (track?.localPath) return;
-
         qualityRef.current = q;
         void getPrefs().then(prefs => savePrefs({
             genres: prefs?.genres ?? [],
@@ -668,16 +765,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             ...prefs,
             streamingQuality: q,
         }));
-        // Audius fallback tracks are a fixed MP3 source. Remember the preference
-        // for the next Tidal track without restarting the current MP3 needlessly.
-        if (track?.source === 'audius') return;
+        // Fixed-quality sources keep their current audio. A match still in
+        // progress will pick up the preference when it loads.
+        if (track?.localPath || track?.source === 'audius' || resolvingFromRef.current !== undefined) return;
         pendingSeekRef.current = currentTimeRef.current;
         if (track) fetchStream(track, q);
     }, [fetchStream]);
     setQualityRef.current = setQuality;
 
+    const prefetchNextRef = useRef<(maxAgeMs: number) => void>(() => {});
     const onProgress = useCallback((data: any) => {
-        if (seekInFlightRef.current) return;
+        if (!sourceLoadedRef.current || seekInFlightRef.current) return;
         // Audio is moving on the new source: stop treating paused events as stale,
         // so a pause from the notification in the first seconds is honoured.
         if (streamReloadingRef.current && data.currentTime > 0.5) {
@@ -688,11 +786,15 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const delta = data.currentTime - lastProgressRef.current;
         if (delta > 0 && delta <= 2.5) listenedMsRef.current += delta * 1000;
         lastProgressRef.current = data.currentTime;
-        setCurrentTime(data.currentTime);
+        playbackClock.set(data.currentTime);
         currentTimeRef.current = data.currentTime;
+        const left = Number(data.seekableDuration) - data.currentTime;
+        if (left > 0 && left < PREFETCH_REFRESH_AT_S) prefetchNextRef.current(PREFETCH_REFRESH_AGE_MS);
     }, []);
 
     const onLoad = useCallback((data: any) => {
+        if (!streamUrl) return;
+        sourceLoadedRef.current = true;
         unplayableSkipsRef.current = 0;
         endedRef.current = false;
         const loadedDuration = Number(data.duration) || 0;
@@ -743,18 +845,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (pendingSeekRef.current !== null) {
             const seekTo = pendingSeekRef.current;
             pendingSeekRef.current = null;
-            seek(seekTo);
+            seek(seekTo, loadedDuration);
         } else if (desiredPlayingRef.current) {
             videoRef.current?.resume();
         } else {
             videoRef.current?.pause();
         }
-    }, [fallbackToDefaultSource, fetchStream, seek]);
+    }, [fallbackToDefaultSource, fetchStream, seek, streamUrl]);
 
     const onSeek = useCallback((data: { currentTime: number; seekTime: number }) => {
+        if (!sourceLoadedRef.current) return;
         if (seekGuardTimerRef.current) clearTimeout(seekGuardTimerRef.current);
         const settledTime = Number.isFinite(data.currentTime) ? data.currentTime : data.seekTime;
-        setCurrentTime(settledTime);
+        playbackClock.set(settledTime);
         currentTimeRef.current = settledTime;
         seekInFlightRef.current = false;
 
@@ -774,17 +877,18 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         console.log('Audio error:', JSON.stringify(e));
         // While the next song resolves the old stream is only held; its errors don't count.
         if (!streamUrl) return;
+        sourceLoadedRef.current = false;
         // A song that was already playing is never skipped for an error (its URL
         // most likely expired): fetch a fresh stream and resume where it was.
         const failing = currentTrackRef.current;
         if (failing && currentTimeRef.current > 3 && midSongRetriesRef.current < MAX_MIDSONG_RETRIES) {
             midSongRetriesRef.current += 1;
-            const resumeAt = currentTimeRef.current;
+            const requestId = streamRequestIdRef.current;
+            pendingSeekRef.current = currentTimeRef.current;
             prefetchRef.current = null;
             setTimeout(() => {
-                if (currentTrackRef.current !== failing) return;
+                if (requestId !== streamRequestIdRef.current || currentTrackRef.current !== failing) return;
                 fetchStream(failing, qualityRef.current);
-                pendingSeekRef.current = resumeAt;
             }, 350);
             return;
         }
@@ -843,85 +947,81 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setIsPlaying(false);
     }, [fallbackToDefaultSource, fetchStream, streamUrl, skipUnplayable]);
 
-    // Builds a diverse radio batch from public ListenBrainz/MusicBrainz similarity
-    // signals, then blends in the user's on-device listening profile. The service has
-    // a same-artist/profile fallback, so playback still continues if either public API
-    // is unavailable.
-    const buildRecommendations = useCallback(async (): Promise<Track[]> => {
-        const cur = currentTrackRef.current;
-        if (!cur) return [];
-        const session = playSessionRef.current;
-        const pending = radioRequestRef.current;
-        if (pending?.session === session) return pending.promise;
-        const request = (async () => {
-        const recent = new Set([...trackIds(cur), ...recentIdsRef.current, ...queueRef.current.flatMap(trackIds), ...autoQueueRef.current.flatMap(trackIds),
-            ...(appSettings().noRepeatInSession ? sessionSeenRef.current : [])]);
-        const uniq = await getRadioRecommendations(cur, recent, 60);
-        uniq.forEach(track => sessionSeenRef.current.add(track.id));
-        if (shuffleRef.current) {
-            for (let i = uniq.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [uniq[i], uniq[j]] = [uniq[j], uniq[i]];
-            }
-        }
-        return uniq;
-        })();
-        radioRequestRef.current = { session, promise: request };
-        try { return await request; }
-        finally { if (radioRequestRef.current?.promise === request) radioRequestRef.current = null; }
-    }, []);
+    // A dropped connection gives no error: React Native's network client has no
+    // timeouts, so the player would wait on it for ever. Treat it as a failure.
+    const onVideoErrorRef = useRef(onVideoError);
+    onVideoErrorRef.current = onVideoError;
+    useEffect(() => {
+        if (!isPlaying || !isBuffering || !streamUrl) return;
+        const stuckAt = currentTimeRef.current;
+        const timer = setTimeout(() => {
+            if (desiredPlayingRef.current && currentTimeRef.current === stuckAt) void onVideoErrorRef.current({ error: 'stalled' });
+        }, STALL_TIMEOUT_MS);
+        return () => clearTimeout(timer);
+    }, [isPlaying, isBuffering, streamUrl]);
 
-    // Endless AutoPlay: the next station is seeded from the last song already in
-    // the list, so scrolling (or a queue running low) keeps adding related music.
-    const moreInFlightRef = useRef(false);
-    const usedSeedsRef = useRef<Set<number>>(new Set());
+    // Playback and the queue share one refill. Stop at the first useful batch
+    // so an empty station cannot stall Next behind a long chain of lookups.
     const loadMoreUpNext = useCallback(async () => {
-        if (moreInFlightRef.current || !currentTrackRef.current) return;
-        moreInFlightRef.current = true;
+        const cur = currentTrackRef.current;
+        if (!cur || !appSettings().autoplay || autoQueueRef.current.length >= RADIO_QUEUE_TARGET) return;
         const session = playSessionRef.current;
-        try {
-            const candidates = [...autoQueueRef.current].reverse().filter(track => !usedSeedsRef.current.has(track.id));
-            // Keep pulling stations until at least 25 songs are lined up; one seed
-            // can return only a couple of new songs once duplicates are dropped.
-            const seeds = [...candidates.slice(0, 6), currentTrackRef.current, ...queueRef.current.slice(-2), ...historyRef.current.slice(0, 3)]
-                .filter((seed, i, all) => all.findIndex(other => other.id === seed.id) === i);
+        const generation = radioGenerationRef.current;
+        const pending = radioRequestRef.current;
+        if (pending?.session === session && pending.generation === generation) return pending.promise;
+        const request = (async () => {
+            const beganWithoutExplicitQueue = queueRef.current.length === 0;
+            const seenSeeds = new Set<string>();
+            const seeds = [...autoQueueRef.current.slice(-2).reverse(), cur, ...queueRef.current.slice(-1), ...historyRef.current.slice(0, 3)]
+                .filter(seed => {
+                    const key = seed.ytVideoId || `${seed.source}:${seed.id}`;
+                    if (seenSeeds.has(key)) return false;
+                    seenSeeds.add(key);
+                    return true;
+                })
+                .slice(0, RADIO_SEEDS_PER_REFILL);
             for (const seed of seeds) {
-                if (autoQueueRef.current.length >= 25) return;
-                usedSeedsRef.current.add(seed.id);
-                const exclude = new Set([...trackIds(seed), ...(currentTrackRef.current ? trackIds(currentTrackRef.current) : []), ...recentIdsRef.current,
-                    ...queueRef.current.flatMap(trackIds), ...autoQueueRef.current.flatMap(trackIds), ...sessionSeenRef.current]);
-                const items = await getRadioRecommendations(seed, exclude, 40);
-                if (playSessionRef.current !== session) return;
-                if (items.length === 0) continue;
-                items.forEach(track => sessionSeenRef.current.add(track.id));
-                autoQueueRef.current = appendRadioTracks(autoQueueRef.current, items, new Set([...recentIdsRef.current, ...queueRef.current.flatMap(trackIds)]));
-                syncUpNext();
+                const excluded = new Set([...trackIds(seed), ...trackIds(cur), ...recentIdsRef.current,
+                    ...queueRef.current.flatMap(trackIds), ...autoQueueRef.current.flatMap(trackIds),
+                    ...(appSettings().noRepeatInSession ? sessionSeenRef.current : [])]);
+                const items = await getRadioRecommendations(seed, excluded, RADIO_QUEUE_TARGET).catch(() => []);
+                if (playSessionRef.current !== session || radioGenerationRef.current !== generation || !appSettings().autoplay) return;
+                if (beganWithoutExplicitQueue && queueRef.current.length > 0) return;
+                if (!items.length) continue;
+
+                const previous = autoQueueRef.current;
+                const reserved = new Set([...trackIds(cur), ...recentIdsRef.current, ...queueRef.current.flatMap(trackIds)]);
+                const fresh = items.filter(track => !appSettings().noRepeatInSession || !sessionSeenRef.current.has(track.id));
+                const ordered = shuffleRef.current ? shuffled(fresh) : fresh;
+                const next = appendRadioTracks(previous, ordered, reserved).slice(0, RADIO_QUEUE_TARGET);
+                if (next.length !== previous.length || next.some((track, index) => track !== previous[index])) {
+                    autoQueueRef.current = next;
+                    syncUpNext();
+                }
+                const added = next.filter(track => !previous.includes(track));
+                if (!added.length) continue;
+                added.forEach(track => trackIds(track).forEach(id => sessionSeenRef.current.add(id)));
+                return;
             }
-        } catch { /* try again on the next scroll */ } finally {
-            moreInFlightRef.current = false;
+        })().catch(() => { /* A later skip or track change can retry the refill. */ });
+        radioRequestRef.current = { session, generation, promise: request };
+        setIsLoadingRecommendations(true);
+        try {
+            await request;
+        } finally {
+            if (radioRequestRef.current?.promise === request) clearRadioRequest();
         }
-    }, [syncUpNext]);
+    }, [clearRadioRequest, syncUpNext]);
 
     // Prepare the next songs as soon as a track starts. The next/skip button can then
     // react immediately instead of waiting for recommendation network calls on press.
     useEffect(() => {
-        if (!currentTrack || resolvingFromRef.current !== undefined) return;
-        let cancelled = false;
-        const session = playSessionRef.current;
-        if (autoQueueRef.current.length < 15) buildRecommendations().then(items => {
-            if (!cancelled && playSessionRef.current === session && items.length > 0) {
-                autoQueueRef.current = appendRadioTracks(autoQueueRef.current, items, new Set([...recentIdsRef.current, ...queueRef.current.flatMap(trackIds)]));
-                syncUpNext();
-            }
-            // Keep a deep list ready so playback never runs dry.
-            if (!cancelled && autoQueueRef.current.length < 25) void loadMoreUpNext();
-        }).catch(() => { });
-        else if (autoQueueRef.current.length < 25) void loadMoreUpNext();
-        return () => { cancelled = true; };
-    }, [currentTrack, buildRecommendations, syncUpNext, loadMoreUpNext]);
+        if (!autoplay || !currentTrack || resolvingFromRef.current !== undefined) return;
+        if (autoQueueRef.current.length < 15) void loadMoreUpNext();
+    }, [autoplay, currentTrack, loadMoreUpNext]);
 
     // Shared "what plays next" logic, used by both natural track-end and manual skip.
-    // Priority: repeat-one → user queue → auto-recommendations → (repeat-all replays) → stop.
+    // Priority: repeat-one → user queue → repeat-all playlist → auto-recommendations → stop.
     const advanceToNextTrack = useCallback(async (skippingUnplayable: boolean = false, manual: boolean = false) => {
         // Every call supersedes the one before it, so a Next pressed while an
         // earlier one is still fetching is never dropped.
@@ -942,7 +1042,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
         // Repeat All with a playlist: start the playlist over (before any radio).
         if (repeatModeRef.current === 'all' && playlistRef.current.length > 0) {
-            const order = shuffleRef.current ? shuffled(playlistRef.current) : playlistRef.current;
+            const playlist = playlistRef.current;
+            let order = playlist;
+            if (shuffleRef.current) {
+                const indices = shuffled(playlist.map((_, index) => index));
+                order = indices.map(index => playlist[index]);
+                unshuffledRef.current = playlist.filter((_, index) => index !== indices[0]);
+            }
             const [first, ...rest] = order;
             syncQueue(rest);
             startTrack(first, 0, true);
@@ -958,19 +1064,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (autoQueueRef.current.length === 0) {
-            const more = await buildRecommendations();
-            if (stale()) return;
-            autoQueueRef.current = appendRadioTracks(autoQueueRef.current, more, new Set(recentIdsRef.current));
-            syncUpNext();
-        }
-        if (autoQueueRef.current.length === 0 && queueRef.current.length === 0) {
-            await loadMoreUpNext();
-            if (stale()) return;
-        }
-        if (autoQueueRef.current.length === 0 && queueRef.current.length === 0) {
-            await new Promise<void>(resolve => setTimeout(resolve, 2000));
-            if (stale()) return;
-            usedSeedsRef.current.clear();
             await loadMoreUpNext();
             if (stale()) return;
         }
@@ -982,7 +1075,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             startTrack(queued, 0, true);
             return;
         }
-        const next = autoQueueRef.current.shift();
+        const next = appSettings().autoplay ? autoQueueRef.current.shift() : undefined;
         syncUpNext();
         // The next track's effect refills using its own session token, so an
         // obsolete request cannot insert songs after a manual playlist switch.
@@ -998,7 +1091,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 setIsBuffering(false);
             }
         }
-    }, [startTrack, syncQueue, buildRecommendations, syncUpNext, loadMoreUpNext]);
+    }, [startTrack, syncQueue, syncUpNext, loadMoreUpNext]);
 
     const playNext = useCallback((track?: Track) => {
         // Manual skip shouldn't hand control to the jam owner — that's only for natural
@@ -1042,6 +1135,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const prev = historyRef.current[0];
         if (prev) {
             historyRef.current = historyRef.current.slice(1);
+            setHistory(historyRef.current);
             // Next from here returns to the song we came from.
             const cur = currentTrackRef.current;
             if (cur) syncQueue([cur, ...queueRef.current]);
@@ -1051,24 +1145,51 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
     }, [seek, startTrack, syncQueue]);
 
-    // Fetch the next song's stream while this one plays, so Next starts at once.
-    useEffect(() => {
-        const next = upNext[0];
-        if (!next || next.localPath || next.source === 'audius') return;
-        const wanted = qualityRef.current;
-        const key = `${next.id}:${wanted}`;
-        if (prefetchKeyRef.current === key) return;
-        prefetchKeyRef.current = key;
-        // Not cancelled when the list re-renders: the result is kept only while
-        // this song is still the one coming up, and a failure allows a retry.
-        (async () => {
-            const real = await resolveYouTubeTrack(next).catch(() => null);
-            const data = real && !isYouTubeOnly(real) ? await API.getTrackStreamData(real, wanted).catch(() => null) : null;
-            if (prefetchKeyRef.current !== key) return;
-            if (real && data) prefetchRef.current = { id: real.id, quality: wanted, at: Date.now(), data };
-            else prefetchKeyRef.current = null;
+    // Resolve only the head of the queue. Edits further down the list should not
+    // trigger extra catalogue lookups or invalidate a usable prefetched stream.
+    const nextTrack = upNext[0];
+    const requestedQuality = qualityRef.current;
+    const activePlaySession = playSessionRef.current;
+    prefetchNextRef.current = (maxAgeMs: number) => {
+        if (!nextTrack || nextTrack.localPath || nextTrack.source === 'audius') {
+            prefetchRef.current = null;
+            prefetchPendingRef.current = null;
+            return;
+        }
+        const cached = prefetchRef.current;
+        if (cached?.queued === nextTrack && cached.quality === requestedQuality && Date.now() - cached.at < maxAgeMs) return;
+        const pending = prefetchPendingRef.current;
+        if (pending?.queued === nextTrack && pending.quality === requestedQuality) return;
+        // Offline or refused a moment ago: progress ticks must not retry at once.
+        const failed = prefetchFailedRef.current;
+        if (failed?.queued === nextTrack && Date.now() - failed.at < 15000) return;
+        if (cached?.queued !== nextTrack || cached.quality !== requestedQuality) prefetchRef.current = null;
+        const request = { queued: nextTrack, quality: requestedQuality, claimed: false, promise: Promise.resolve<Prepared | null>(null) };
+        prefetchPendingRef.current = request;
+        // Claimed: its song has started and is waiting for this answer.
+        const stillNext = () => request.claimed || (prefetchPendingRef.current === request && qualityRef.current === requestedQuality
+            && (queueRef.current[0] ?? autoQueueRef.current[0]) === nextTrack);
+        request.promise = (async () => {
+            let ready: Prepared | null = null;
+            try {
+                const real = await resolveYouTubeTrack(nextTrack) ?? nextTrack;
+                if (!stillNext()) return null;
+                // The same order as playing it: the lossless sources, then YouTube.
+                const data = (isYouTubeOnly(real) ? null : await API.getTrackStreamData(real, requestedQuality).catch(() => null))
+                    ?? (stillNext() ? await youTubeStream(real) : null);
+                if (data && stillNext()) {
+                    ready = { queued: nextTrack, quality: requestedQuality, resolved: real, at: Date.now(), data };
+                    if (!request.claimed) prefetchRef.current = ready;
+                }
+            } catch { /* The normal playback path will resolve the track. */ }
+            finally {
+                if (!ready) prefetchFailedRef.current = { queued: nextTrack, at: Date.now() };
+                if (prefetchPendingRef.current === request) prefetchPendingRef.current = null;
+            }
+            return ready;
         })();
-    }, [upNext, quality]);
+    };
+    useEffect(() => { prefetchNextRef.current(PREFETCH_TTL_MS); }, [nextTrack, requestedQuality, activePlaySession]);
 
     // Keep JS running in the background while music is wanted (see ApkInstaller.startKeepAlive).
     useEffect(() => {
@@ -1128,10 +1249,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             syncQueue(shuffled(queueRef.current));
             autoQueueRef.current = shuffled(autoQueueRef.current);
         } else if (unshuffledRef.current) {
-            const left = new Set(queueRef.current.map(t => t.id));
-            const kept = unshuffledRef.current.filter(t => left.has(t.id));
-            const keptIds = new Set(kept.map(t => t.id));
-            syncQueue([...kept, ...queueRef.current.filter(t => !keptIds.has(t.id))]);
+            const remaining = new Map<Track, number>();
+            queueRef.current.forEach(track => remaining.set(track, (remaining.get(track) ?? 0) + 1));
+            const take = (track: Track) => {
+                const count = remaining.get(track) ?? 0;
+                if (count === 0) return false;
+                remaining.set(track, count - 1);
+                return true;
+            };
+            const kept = unshuffledRef.current.filter(take);
+            syncQueue([...kept, ...queueRef.current.filter(take)]);
             unshuffledRef.current = null;
         }
         syncUpNext();
@@ -1141,7 +1268,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // One end per song. A second "ended" from the old stream (sent while the
         // next song loads, or while the old stream is only held) must not skip
         // the song that just started; neither must one in its first seconds.
-        if (endedRef.current || !streamUrl) return;
+        if (endedRef.current || !streamUrl || !sourceLoadedRef.current) return;
         // A stale end from the old stream arrives in the new song's first seconds,
         // while it is still near its start; a seek to the end is a real end.
         const nearEnd = duration > 0 && currentTimeRef.current >= duration - 3;
@@ -1152,7 +1279,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         lastTransportIntentAtRef.current = Date.now();
         // Jam (or any registered owner) gets first say on what happens at track end.
         if (onTrackEndRef.current) {
-            try { if (onTrackEndRef.current()) return; } catch { /* fall through */ }
+            const session = playSessionRef.current;
+            try {
+                if (onTrackEndRef.current()) {
+                    if (session === playSessionRef.current) {
+                        desiredPlayingRef.current = false;
+                        setIsPlaying(false);
+                    }
+                    return;
+                }
+            } catch { /* fall through */ }
         }
         advanceToNextTrack();
     }, [advanceToNextTrack, streamUrl, duration]);
@@ -1175,11 +1311,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const playerSummary = useMemo<PlayerSummaryContextType>(() => ({
         currentTrack,
         isPlaying,
+        quality,
         playTrack,
-        playFromUpNext,
+        playPlaylist,
+        togglePlayPause,
+        setQuality,
         addToQueue,
-        upNext,
-    }), [addToQueue, currentTrack, isPlaying, playFromUpNext, playTrack, upNext]);
+        playNextInQueue,
+    }), [addToQueue, currentTrack, isPlaying, playNextInQueue, playPlaylist, playTrack, quality, setQuality, togglePlayPause]);
 
     // The player stays mounted between songs, paused on the last stream, so the
     // media session and its foreground service survive the switch. Without it
@@ -1187,35 +1326,41 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // song never starts.
     if (streamUrl) heldUrlRef.current = streamUrl;
     const playerUrl = streamUrl ?? heldUrlRef.current;
+    // The native player does not need a new source object on every progress tick.
+    const videoSource = useMemo(() => playerUrl ? {
+        uri: playerUrl,
+        ...(/\.mpd(?:[?#]|$)/i.test(playerUrl) ? { type: 'mpd' as const } : {}),
+        metadata: mediaMetadata,
+    } : undefined, [playerUrl, mediaMetadata]);
+    const onBuffer = useCallback(({ isBuffering: buffering }: { isBuffering: boolean }) => {
+        if (streamUrl && (buffering || sourceLoadedRef.current)) setIsBuffering(buffering);
+    }, [streamUrl]);
 
     return (
         <PlayerSummaryContext.Provider value={playerSummary}>
             <PlayerContext.Provider value={{
-                currentTrack, isPlaying, isBuffering, currentTime, duration,
+                currentTrack, isPlaying, isBuffering, duration,
                 volume, quality, playTrack, playPlaylist, togglePlayPause, seek, setVolume, setQuality,
                 playNext, playPrevious, queue, upNext, history, loadMoreUpNext, playFromUpNext, addToQueue, removeFromQueue, moveInQueue, playNextInQueue, clearQueue,
+                isLoadingRecommendations,
                 repeatMode, cycleRepeat, shuffle, toggleShuffle,
                 setOnTrackEnd, verifiedFormat, lucidaProgress, usingFallback,
             }}>
                 {children}
-                {playerUrl && (
+                {videoSource && (
                     <Video
                     ref={videoRef}
                     // A remote .mpd is DASH — tell the player explicitly, because
                     // it does not reliably infer DASH from the URL alone (the
                     // manifest would load but never start, stuck at 0:00).
-                    source={{
-                        uri: playerUrl,
-                        ...(/\.mpd(?:[?#]|$)/i.test(playerUrl) ? { type: 'mpd' as const } : {}),
-                        metadata: mediaMetadata,
-                    }}
+                    source={videoSource}
                     paused={!isPlaying || !streamUrl}
                     volume={volume}
                     onProgress={onProgress}
                     progressUpdateInterval={250}
                     onLoad={onLoad}
                     onSeek={onSeek}
-                    onBuffer={({ isBuffering: b }: any) => setIsBuffering(b)}
+                    onBuffer={onBuffer}
                     onError={onVideoError}
                     onEnd={onEnd}
                     // OS-level media controls (lock screen, notification bar, Control Center).

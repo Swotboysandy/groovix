@@ -1,12 +1,13 @@
 import React, {
     createContext, useContext, useState, useRef,
-    useCallback, useEffect,
+    useCallback, useEffect, useMemo,
 } from 'react';
 import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../config/supabase';
 import type { Track } from '../types';
 import { usePlayer } from './PlayerContext';
+import { playbackClock } from '../services/playbackClock';
 
 // ─── Why a table, not realtime ──────────────────────────────────────────────────
 // On React Native, Supabase Realtime is unreliable: broadcast messages aren't
@@ -101,6 +102,13 @@ const POLL_MS = 1000;       // how often we read others' state
 const HEARTBEAT_MS = 6000;  // how often we refresh our own row (keeps us "alive")
 const BEHIND_S = 4;         // seconds of drift before we offer a "Sync" button
 
+function sameTrack(left: Track | null | undefined, right: Track): boolean {
+    return !!left && (
+        (!!right.ytVideoId && left.ytVideoId === right.ytVideoId)
+        || (left.id === right.id && (!left.ytVideoId || !right.ytVideoId))
+    );
+}
+
 function makeCode(): string {
     return Math.random().toString(36).substring(2, 7).toUpperCase();
 }
@@ -123,7 +131,6 @@ function minTrack(t: Track): Track {
         sourceUrl: t.sourceUrl,
         isrc: t.isrc,
         ytVideoId: t.ytVideoId,
-        localPath: t.localPath,
         coverUrl: t.coverUrl,
         audioQuality: t.audioQuality,
         mediaMetadata: t.mediaMetadata,
@@ -157,7 +164,7 @@ async function readCachedChat(slug: string): Promise<ChatMessage[]> {
 }
 
 export function JamProvider({ children }: { children: React.ReactNode }) {
-    const { currentTrack, isPlaying, currentTime, isBuffering, playTrack, togglePlayPause, seek, setOnTrackEnd } = usePlayer();
+    const { currentTrack, isPlaying, isBuffering, playTrack, togglePlayPause, seek, setOnTrackEnd } = usePlayer();
 
     const [room, setRoom] = useState<{ slug: string; isHost: boolean; participants: string[] } | null>(null);
     const [myName, setMyName] = useState('');
@@ -170,16 +177,20 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     const clientIdRef = useRef('');
     const isHostRef = useRef(false);
     const slugRef = useRef('');
+    const roomReadyRef = useRef(false);
     const me = useRef<MemberData>({ name: '', isHost: false, playback: null, adds: [], votes: [], removed: [], chat: [] });
 
     const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null);
     const heartbeatTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+    const pollingClientRef = useRef<string | null>(null);
 
     // host: which queue entry is currently spinning; everyone: latest queue + now-playing mirrors
     const nowPlayingIdRef = useRef<string | null>(null);
     const queueRef = useRef<JamTrack[]>([]);
     const nowPlayingRef = useRef<NowPlaying | null>(null);
-    const lastAdoptedIdRef = useRef<number | null>(null);
+    const lastAutoSyncRef = useRef(0);
+    const lastRequestedTrackRef = useRef<Track | null>(null);
+    const followerEndedRef = useRef<{ track: Track; position: number } | null>(null);
     // perf: skip setState when the merged view hasn't actually changed (poll runs every 1s)
     const sigQueue = useRef('');
     const sigChat = useRef('');
@@ -190,14 +201,14 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     // latest player state in refs (no stale closures)
     const isPlayingRef = useRef(isPlaying);
     const currentTrackRef = useRef(currentTrack);
-    const currentTimeRef = useRef(currentTime);
+    const currentTimeRef = useRef(playbackClock.get());
     const isBufferingRef = useRef(isBuffering);
     const playTrackRef = useRef(playTrack);
     const togglePlayPauseRef = useRef(togglePlayPause);
     const seekRef = useRef(seek);
     useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
     useEffect(() => { currentTrackRef.current = currentTrack; }, [currentTrack]);
-    useEffect(() => { currentTimeRef.current = currentTime; }, [currentTime]);
+    useEffect(() => playbackClock.subscribe(() => { currentTimeRef.current = playbackClock.get(); }), []);
     useEffect(() => { isBufferingRef.current = isBuffering; }, [isBuffering]);
     useEffect(() => { playTrackRef.current = playTrack; }, [playTrack]);
     useEffect(() => { togglePlayPauseRef.current = togglePlayPause; }, [togglePlayPause]);
@@ -208,16 +219,19 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     // ── Write our own row (HTTP upsert) ───────────────────────────────────────
     const pushState = useCallback(async () => {
-        if (!slugRef.current) return;
+        if (!roomReadyRef.current || !slugRef.current) return;
+        const slug = slugRef.current, cid = clientIdRef.current;
         try {
             const { error } = await supabase.from(TABLE).upsert({
-                room: slugRef.current,
-                client_id: clientIdRef.current,
+                room: slug,
+                client_id: cid,
                 data: me.current,
                 updated_at: new Date().toISOString(),
             });
-            setIsConnected(!error);
-        } catch { setIsConnected(false); }
+            if (slugRef.current === slug && clientIdRef.current === cid) setIsConnected(!error);
+        } catch {
+            if (slugRef.current === slug && clientIdRef.current === cid) setIsConnected(false);
+        }
     }, []);
 
     // ── Merge a set of member rows into the shared view ───────────────────────
@@ -277,26 +291,43 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         const host = members.find(m => m.isHost);
         const hp = host?.playback;
         const np: NowPlaying | null = hp?.track ? { track: hp.track, playing: hp.status === 'playing' } : null;
+        const previous = nowPlayingRef.current;
         const npSig = np ? `${np.track.id}:${np.playing}` : '';
-        const npPrev = nowPlayingRef.current ? `${nowPlayingRef.current.track.id}:${nowPlayingRef.current.playing}` : '';
+        const npPrev = previous ? `${previous.track.id}:${previous.playing}` : '';
+        nowPlayingRef.current = np;
         if (npSig !== npPrev) {
-            nowPlayingRef.current = np;
             setNowPlaying(np);
         }
 
-        // followers track the live position and ADOPT the room's song when it CHANGES.
-        // We never force play/pause on the same song — so you can pause for yourself and
-        // tap "Sync" to rejoin. A genuine song change still switches everyone over.
+        // Adopt a new recording immediately. The sync timer handles transport
+        // changes and drift on the current recording.
         if (!isHostRef.current) {
-            if (hp?.track && hp.status === 'playing') {
-                hostPosRef.current = { trackId: hp.track.id, pos: hp.position_ms / 1000, at: hp.ts };
-                if (hp.track.id !== currentTrackRef.current?.id && hp.track.id !== lastAdoptedIdRef.current) {
-                    lastAdoptedIdRef.current = hp.track.id;
-                    const live = hp.position_ms / 1000 + (Date.now() - hp.ts) / 1000;
+            if (hp?.track) {
+                const position = hp.position_ms / 1000;
+                const now = Date.now();
+                const live = position + (hp.status === 'playing' ? Math.max(0, now - hp.ts) / 1000 : 0);
+                hostPosRef.current = { trackId: hp.track.id, pos: position, at: hp.ts };
+                const finished = followerEndedRef.current;
+                const finishedThisTrack = sameTrack(finished?.track, hp.track);
+                const restarted = finished !== null && finishedThisTrack
+                    && hp.status === 'playing' && live < finished.position - BEHIND_S;
+                if (!finishedThisTrack || restarted) followerEndedRef.current = null;
+                // Set the cooldown here as well so a poll and the timer cannot
+                // both launch the same track before React reports the change.
+                const needsTrack = !finishedThisTrack && !sameTrack(currentTrackRef.current, hp.track);
+                const canRequest = now - lastAutoSyncRef.current > 5000 || !sameTrack(lastRequestedTrackRef.current, hp.track);
+                if (hp.status === 'playing' && (restarted || (needsTrack && canRequest))) {
+                    lastRequestedTrackRef.current = hp.track;
+                    lastAutoSyncRef.current = now;
                     playTrackRef.current(hp.track, live > 2 ? live : 0);
                 }
             } else {
                 hostPosRef.current = null;
+                followerEndedRef.current = null;
+                lastRequestedTrackRef.current = null;
+                if (previous?.playing && isPlayingRef.current && sameTrack(currentTrackRef.current, previous.track)) {
+                    togglePlayPauseRef.current();
+                }
             }
         }
     }, []);
@@ -306,13 +337,17 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     // recompute locally right away (optimistic) + push our row
     const pushAndReflect = useCallback(() => {
+        if (!roomReadyRef.current) return;
         applyMembers([me.current, ...lastOthers.current]);
         pushState();
     }, [applyMembers, pushState]);
 
     // ── Read all rows for our room and merge ──────────────────────────────────
     const pollAndRemember = useCallback(async () => {
-        if (!slugRef.current) return;
+        if (!roomReadyRef.current || !slugRef.current) return;
+        const slug = slugRef.current, cid = clientIdRef.current;
+        if (pollingClientRef.current === cid) return;
+        pollingClientRef.current = cid;
         try {
             // Membership is explicit: Android may pause timers while an app is
             // backgrounded, so heartbeat age must never make a person vanish.
@@ -320,13 +355,18 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             const { data, error } = await supabase
                 .from(TABLE)
                 .select('client_id,data,updated_at')
-                .eq('room', slugRef.current);
+                .eq('room', slug);
+            if (slugRef.current !== slug || clientIdRef.current !== cid) return;
             if (error) { setIsConnected(false); return; }
             setIsConnected(true);
             const rows = (data || []) as { client_id: string; data: MemberData }[];
             lastOthers.current = rows.filter(r => r.client_id !== clientIdRef.current).map(r => r.data).filter(Boolean);
             applyMembers([...lastOthers.current, me.current]);
-        } catch { setIsConnected(false); }
+        } catch {
+            if (slugRef.current === slug && clientIdRef.current === cid) setIsConnected(false);
+        } finally {
+            if (pollingClientRef.current === cid) pollingClientRef.current = null;
+        }
     }, [applyMembers]);
 
     // ── Start / stop the room ─────────────────────────────────────────────────
@@ -352,23 +392,37 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     }, [pollAndRemember, pushState]);
 
     const enterRoom = useCallback(async (slug: string, name: string, host: boolean) => {
+        roomReadyRef.current = false;
+        if (pollTimer.current) { clearInterval(pollTimer.current); pollTimer.current = null; }
+        if (heartbeatTimer.current) { clearInterval(heartbeatTimer.current); heartbeatTimer.current = null; }
         const safeName = cleanName(name) || 'Guest';
         clientIdRef.current = `${safeName}-${rid()}`;
+        const cid = clientIdRef.current;
         isHostRef.current = host;
         slugRef.current = slug;
         lastOthers.current = [];
+        queueRef.current = [];
         nowPlayingIdRef.current = null;
         nowPlayingRef.current = null;
-        lastAdoptedIdRef.current = null;
+        lastRequestedTrackRef.current = null;
+        lastAutoSyncRef.current = 0;
+        followerEndedRef.current = null;
+        hostPosRef.current = null;
+        prevSig.current = null;
         behindRef.current = false;
         sigQueue.current = ''; sigChat.current = ''; sigParts.current = ''; sigStoredChat.current = '';
-        cachedMessagesRef.current = await readCachedChat(slug);
+        const cached = await readCachedChat(slug);
+        if (slugRef.current !== slug || clientIdRef.current !== cid) return;
+        cachedMessagesRef.current = cached;
         me.current = { name: safeName, isHost: host, playback: null, adds: [], votes: [], removed: [], chat: [] };
+        roomReadyRef.current = true;
         setMyName(safeName);
         setRoom({ slug, isHost: host, participants: [safeName] });
         setQueue([]); setMessages(cachedMessagesRef.current); setNowPlaying(null); setBehind(false); setIsConnected(false);
         await pushState();      // announce ourselves
+        if (slugRef.current !== slug || clientIdRef.current !== cid) return;
         await pollAndRemember(); // pull current state immediately
+        if (slugRef.current !== slug || clientIdRef.current !== cid) return;
         startTimers();
     }, [pushState, pollAndRemember, startTimers]);
 
@@ -405,6 +459,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     const leaveRoom = useCallback(() => {
         const slug = slugRef.current, cid = clientIdRef.current;
+        roomReadyRef.current = false;
         if (pollTimer.current) { clearInterval(pollTimer.current); pollTimer.current = null; }
         if (heartbeatTimer.current) { clearInterval(heartbeatTimer.current); heartbeatTimer.current = null; }
         if (slug) {
@@ -417,7 +472,10 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         setQueue([]); setMessages([]); setNowPlaying(null); setBehind(false);
         isHostRef.current = false; slugRef.current = '';
         nowPlayingIdRef.current = null; nowPlayingRef.current = null;
-        lastAdoptedIdRef.current = null; behindRef.current = false;
+        lastRequestedTrackRef.current = null; behindRef.current = false;
+        followerEndedRef.current = null;
+        queueRef.current = [];
+        hostPosRef.current = null;
         me.current = { name: '', isHost: false, playback: null, adds: [], votes: [], removed: [], chat: [] };
         lastOthers.current = [];
         cachedMessagesRef.current = [];
@@ -426,7 +484,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     // ── Host: publish playback whenever it changes ────────────────────────────
     const prevSig = useRef<string | null>(null);
     useEffect(() => {
-        if (!slugRef.current || !isHostRef.current) return;
+        if (!roomReadyRef.current || !isHostRef.current) return;
         const sig = `${isPlaying ? 'playing' : 'paused'}:${currentTrack?.id ?? ''}`;
         if (sig === prevSig.current) return;
         prevSig.current = sig;
@@ -441,37 +499,45 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             },
         };
         pushState();
-    }, [isPlaying, currentTrack, pushState]);
+    }, [isPlaying, currentTrack, pushState, room?.slug]);
 
     // ── Host: a seek (scrubbing the progress bar) is published straight away ──
     useEffect(() => {
-        if (!slugRef.current || !isHostRef.current || !isPlaying || isBuffering) return;
-        const pb = me.current.playback;
-        if (!pb || pb.status !== 'playing' || pb.track?.id !== currentTrack?.id) return;
-        const expected = pb.position_ms / 1000 + (Date.now() - pb.ts) / 1000;
-        if (Math.abs(currentTime - expected) < 2) return;
-        me.current = { ...me.current, playback: { ...pb, position_ms: Math.round(currentTime * 1000), ts: Date.now() } };
-        pushState();
-    }, [currentTime, isPlaying, isBuffering, currentTrack, pushState]);
+        if (!isPlaying || isBuffering) return;
+        const publishSeek = () => {
+            if (!roomReadyRef.current || !isHostRef.current) return;
+            const pb = me.current.playback;
+            if (!pb || pb.status !== 'playing' || pb.track?.id !== currentTrack?.id) return;
+            const currentTime = playbackClock.get();
+            const expected = pb.position_ms / 1000 + (Date.now() - pb.ts) / 1000;
+            if (Math.abs(currentTime - expected) < 2) return;
+            me.current = { ...me.current, playback: { ...pb, position_ms: Math.round(currentTime * 1000), ts: Date.now() } };
+            pushState();
+        };
+        publishSeek();
+        return playbackClock.subscribe(publishSeek);
+    }, [isPlaying, isBuffering, currentTrack, pushState]);
 
     // ── Followers: stay on the host's song, play state and position automatically ──
-    const lastAutoSyncRef = useRef(0);
+    const followsRoom = !!room && !room.isHost;
     useEffect(() => {
+        if (!followsRoom) return;
         const id = setInterval(() => {
             let b = false;
-            if (!isHostRef.current && slugRef.current) {
+            if (roomReadyRef.current && !isHostRef.current) {
                 const np = nowPlayingRef.current;
                 const now = Date.now();
                 // Give the player time to load/seek before acting again.
                 const canAct = now - lastAutoSyncRef.current > 5000;
-                if (np && np.playing) {
+                const waitingForHost = np && sameTrack(followerEndedRef.current?.track, np.track);
+                if (np && np.playing && !waitingForHost) {
                     const hp = hostPosRef.current;
-                    const expected = hp && hp.trackId === np.track.id ? hp.pos + (now - hp.at) / 1000 : 0;
-                    if (currentTrackRef.current?.id !== np.track.id) {
+                    const expected = hp && hp.trackId === np.track.id ? hp.pos + Math.max(0, now - hp.at) / 1000 : 0;
+                    if (!sameTrack(currentTrackRef.current, np.track)) {
                         b = true;
                         if (canAct) {
                             lastAutoSyncRef.current = now;
-                            lastAdoptedIdRef.current = np.track.id;
+                            lastRequestedTrackRef.current = np.track;
                             playTrackRef.current(np.track, expected > 2 ? expected : 0);
                         }
                     } else if (!isBufferingRef.current) {
@@ -483,7 +549,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
                             if (canAct) { lastAutoSyncRef.current = now; seekRef.current(expected); }
                         }
                     }
-                } else if (np && !np.playing && currentTrackRef.current?.id === np.track.id && isPlayingRef.current && canAct) {
+                } else if (np && !np.playing && sameTrack(currentTrackRef.current, np.track) && isPlayingRef.current && canAct) {
                     // Host paused: pause here too.
                     lastAutoSyncRef.current = now;
                     togglePlayPauseRef.current();
@@ -492,10 +558,10 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             if (b !== behindRef.current) { behindRef.current = b; setBehind(b); }
         }, 1500);
         return () => clearInterval(id);
-    }, []);
+    }, [followsRoom]);
 
     // ── Host (DJ) playback control: play the queue, advance on end / skip ──────
-    const advanceQueue = useCallback(() => {
+    const advanceQueue = useCallback((finished = false) => {
         const playedId = nowPlayingIdRef.current;
         if (playedId && !me.current.removed.includes(playedId)) {
             me.current = { ...me.current, removed: [...me.current.removed, playedId] };
@@ -509,6 +575,11 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         } else {
             nowPlayingIdRef.current = null;
             me.current = { ...me.current, playback: null };
+            // Keep a stopped room idle until the host explicitly plays again.
+            prevSig.current = `paused:${currentTrackRef.current?.id ?? ''}`;
+            const wasPlaying = isPlayingRef.current;
+            isPlayingRef.current = false;
+            if (!finished && wasPlaying) togglePlayPauseRef.current();
         }
         pushAndReflect();
     }, [pushAndReflect]);
@@ -528,18 +599,22 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         advanceQueue();
     }, [advanceQueue]);
 
-    // ── Anyone: catch up to the room's live position ──────────────────────────
+    // ── Followers: catch up to the room's live position ───────────────────────
     const syncToRoom = useCallback(() => {
         const np = nowPlayingRef.current;
-        if (!np) return;
+        if (!np || isHostRef.current) return;
         const hp = hostPosRef.current;
-        const live = hp && hp.trackId === np.track.id ? hp.pos + (Date.now() - hp.at) / 1000 : 0;
-        if (currentTrackRef.current?.id !== np.track.id) {
-            lastAdoptedIdRef.current = np.track.id;
+        const live = hp && hp.trackId === np.track.id ? hp.pos + (np.playing ? Math.max(0, Date.now() - hp.at) / 1000 : 0) : 0;
+        const finished = sameTrack(followerEndedRef.current?.track, np.track);
+        followerEndedRef.current = null;
+        lastAutoSyncRef.current = Date.now();
+        if (finished || !sameTrack(currentTrackRef.current, np.track)) {
+            lastRequestedTrackRef.current = np.track;
             playTrackRef.current(np.track, live > 1 ? live : 0);
+            if (!np.playing) togglePlayPauseRef.current();
         } else {
             seekRef.current(live > 1 ? live : 0);
-            if (!isPlayingRef.current) togglePlayPauseRef.current();
+            if (isPlayingRef.current !== np.playing) togglePlayPauseRef.current();
         }
         behindRef.current = false;
         setBehind(false);
@@ -550,8 +625,12 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     useEffect(() => {
         if (!inRoom) { setOnTrackEnd(null); return; }
         setOnTrackEnd(() => {
-            if (!slugRef.current) return false;
-            if (isHostRef.current) { advanceQueue(); return true; }
+            if (!roomReadyRef.current) return false;
+            if (isHostRef.current) { advanceQueue(true); return true; }
+            const np = nowPlayingRef.current;
+            if (np && sameTrack(currentTrackRef.current, np.track)) {
+                followerEndedRef.current = { track: np.track, position: currentTimeRef.current };
+            }
             return true; // follower: don't personal-autoplay; wait for the host's next song
         });
         return () => setOnTrackEnd(null);
@@ -625,7 +704,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     useEffect(() => {
         const subscription = AppState.addEventListener('change', state => {
-            if (state !== 'active' || !slugRef.current) return;
+            if (state !== 'active' || !roomReadyRef.current) return;
             pushState();
             pollAndRemember();
             startTimers();
@@ -633,15 +712,15 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         return () => subscription.remove();
     }, [pollAndRemember, pushState, startTimers]);
 
-    return (
-        <JamContext.Provider value={{
-            room, myName, isHost: room?.isHost ?? false, isConnected, sortedQueue, messages,
-            nowPlaying, behind,
-            createRoom, joinRoom, leaveRoom,
-            addToQueue, addLikedToQueue, vote, removeFromQueue, sendChat,
-            playNow, skipNext, syncToRoom,
-        }}>
-            {children}
-        </JamContext.Provider>
-    );
+    const value = useMemo<JamContextType>(() => ({
+        room, myName, isHost: room?.isHost ?? false, isConnected, sortedQueue, messages,
+        nowPlaying, behind,
+        createRoom, joinRoom, leaveRoom,
+        addToQueue, addLikedToQueue, vote, removeFromQueue, sendChat,
+        playNow, skipNext, syncToRoom,
+    }), [
+        room, myName, isConnected, sortedQueue, messages, nowPlaying, behind, createRoom, joinRoom,
+        leaveRoom, addToQueue, addLikedToQueue, vote, removeFromQueue, sendChat, playNow, skipNext, syncToRoom,
+    ]);
+    return <JamContext.Provider value={value}>{children}</JamContext.Provider>;
 }

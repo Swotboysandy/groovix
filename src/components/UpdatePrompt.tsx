@@ -3,9 +3,12 @@ import {
     View, Text, Modal, Pressable, ScrollView, StyleSheet, NativeModules,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { checkOta } from '../services/otaUpdates';
 import { checkForUpdate, downloadAndInstall, type UpdateInfo } from '../services/updater';
 import { useAppDialog } from '../context/DialogContext';
 import { useTheme } from '../context/ThemeContext';
+import { ACCENT_RED } from '../theme/groovix';
+import Button from './Button';
 
 const NOTIFIED_KEY = 'groovix:update-notified';
 const RECHECK_MS = 6 * 60 * 60 * 1000;
@@ -27,7 +30,9 @@ export default function UpdatePrompt() {
         let active = true;
         const check = async () => {
             const info = await checkForUpdate().catch(() => null);
-            if (!active || !info) return;
+            // No new APK: pick up a JavaScript update quietly, for the next start.
+            if (!info) { void checkOta(); return; }
+            if (!active) return;
             setUpdate(info);
             // One shade notification per new version, so it isn't repeated every check.
             const notified = await AsyncStorage.getItem(NOTIFIED_KEY).catch(() => null);
@@ -49,10 +54,10 @@ export default function UpdatePrompt() {
         setProgress(0);
         try {
             await downloadAndInstall(update.apkUrl, setProgress);
-            // After the installer opens, leave the modal up; the OS takes over.
         } catch (e: any) {
-            setDownloading(false);
             showDialog({ title: 'Update failed', message: e?.message || 'Could not download the update.', icon: 'cloud-offline-outline' });
+        } finally {
+            setDownloading(false);
         }
     };
 
@@ -78,7 +83,7 @@ export default function UpdatePrompt() {
 
                         {downloading ? (
                             <View style={[styles.track, { backgroundColor: 'rgba(128,128,128,0.25)' }]}>
-                                <View style={[styles.fill, { backgroundColor: colors.primary, width: `${Math.round(progress * 100)}%` }]} />
+                                <View style={[styles.fill, { backgroundColor: ACCENT_RED, width: `${Math.round(progress * 100)}%` }]} />
                             </View>
                         ) : null}
 
@@ -100,52 +105,34 @@ export default function UpdatePrompt() {
                         ) : null}
                     </View>
 
-                    <View style={[styles.rule, rule]} />
-                    {downloading ? (
-                        <AlertAction label={progress >= 1 ? 'Opening installer…' : 'Downloading…'} color={colors.primary} disabled />
-                    ) : (
-                        <>
-                            <AlertAction label="Download Now" color={colors.primary} emphasised onPress={handleUpdate} />
-                            <View style={[styles.rule, rule]} />
-                            <AlertAction label="Remind Me Later" color={colors.primary} onPress={dismiss} />
-                        </>
-                    )}
+                    <View style={styles.actions}>
+                        {downloading ? (
+                            <Text style={[styles.message, { color: colors.text }]}>{progress >= 1 ? 'Opening installer…' : `${Math.round(progress * 100)}%`}</Text>
+                        ) : (
+                            <>
+                                <Button label="Download now" onPress={handleUpdate} />
+                                <Button label="Later" variant="secondary" onPress={dismiss} />
+                            </>
+                        )}
+                    </View>
                 </Pressable>
             </Pressable>
         </Modal>
     );
 }
 
-/** Full-width text row; the row washes grey while pressed instead of a ripple. */
-function AlertAction({ label, color, emphasised, disabled, onPress }: {
-    label: string; color: string; emphasised?: boolean; disabled?: boolean; onPress?: () => void;
-}) {
-    return (
-        <Pressable
-            disabled={disabled}
-            onPress={onPress}
-            style={({ pressed }) => [styles.action, pressed && { backgroundColor: 'rgba(128,128,128,0.15)' }]}
-        >
-            <Text style={[styles.actionText, { color, opacity: disabled ? 0.4 : 1 }, emphasised && styles.actionBold]}>{label}</Text>
-        </Pressable>
-    );
-}
-
-// iOS system-alert metrics: 270 wide, 14 corner, 44 tall action rows, hairline rules.
 const styles = StyleSheet.create({
-    backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.28)', alignItems: 'center', justifyContent: 'center' },
-    card: { width: 270, borderRadius: 14, overflow: 'hidden' },
-    body: { paddingHorizontal: 16, paddingVertical: 19, alignItems: 'center' },
-    title: { fontFamily: 'SFProDisplay-Semibold', fontSize: 17, textAlign: 'center' },
-    message: { fontFamily: 'SFProDisplay-Regular', fontSize: 13, lineHeight: 17, marginTop: 4, textAlign: 'center' },
+    backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.62)', paddingHorizontal: 24, alignItems: 'center', justifyContent: 'center' },
+    card: { width: '100%', maxWidth: 420, borderRadius: 24, overflow: 'hidden' },
+    body: { padding: 22 },
+    title: { fontFamily: 'SFProDisplay-Bold', fontSize: 20, lineHeight: 26 },
+    message: { fontFamily: 'SFProDisplay-Regular', fontSize: 14, lineHeight: 20, marginTop: 7 },
     track: { alignSelf: 'stretch', height: 4, borderRadius: 2, marginTop: 12, overflow: 'hidden' },
     fill: { height: 4, borderRadius: 2 },
     whatsNew: { alignSelf: 'stretch', fontFamily: 'SFProDisplay-Semibold', fontSize: 12, marginTop: 12, opacity: 0.6 },
     notes: { alignSelf: 'stretch', maxHeight: 220, marginTop: 4 },
-    note: { fontFamily: 'SFProDisplay-Regular', fontSize: 13, lineHeight: 18, marginBottom: 2 },
+    note: { fontFamily: 'SFProDisplay-Regular', fontSize: 14, lineHeight: 20, marginBottom: 4 },
     noteHeading: { fontFamily: 'SFProDisplay-Semibold' },
     rule: { height: StyleSheet.hairlineWidth },
-    action: { height: 44, alignItems: 'center', justifyContent: 'center' },
-    actionText: { fontFamily: 'SFProDisplay-Regular', fontSize: 17 },
-    actionBold: { fontFamily: 'SFProDisplay-Semibold' },
+    actions: { paddingHorizontal: 22, paddingBottom: 22, gap: 10 },
 });

@@ -12,6 +12,8 @@ import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
+import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -32,13 +34,15 @@ class YouTubeAudioModule(context: ReactApplicationContext) : ReactContextBaseJav
         worker.execute {
             try {
                 ensureInit()
-                val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
-                // ExoPlayer plays both; prefer M4A/AAC, then the highest bitrate.
-                val audio = info.audioStreams
-                    .filter { !it.content.isNullOrEmpty() && it.isUrl }
-                    .sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { it.format?.name == "M4A" }
-                        .thenByDescending { it.averageBitrate })
-                    .firstOrNull()
+                var info = fetchInfo(videoId)
+                var audio = firstPlayable(info)
+                if (audio == null) {
+                    // Every link was refused (403): the cached YouTube player code
+                    // is out of date. Drop it and ask for fresh links once.
+                    YoutubeJavaScriptPlayerManager.clearAllCaches()
+                    info = fetchInfo(videoId)
+                    audio = firstPlayable(info)
+                }
                 if (audio == null) { promise.reject("NO_AUDIO", "No audio stream for $videoId"); return@execute }
                 val map = Arguments.createMap()
                 map.putString("url", audio.content)
@@ -52,7 +56,24 @@ class YouTubeAudioModule(context: ReactApplicationContext) : ReactContextBaseJav
         }
     }
 
+    private fun fetchInfo(videoId: String): StreamInfo =
+        StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
+
+    /** ExoPlayer plays both; prefer M4A/AAC, then the highest bitrate, skipping links YouTube refuses. */
+    private fun firstPlayable(info: StreamInfo): AudioStream? = info.audioStreams
+        .filter { !it.content.isNullOrEmpty() && it.isUrl }
+        .sortedWith(compareByDescending<AudioStream> { it.format?.name == "M4A" }.thenByDescending { it.averageBitrate })
+        .take(3)
+        .firstOrNull { opens(it.content) }
+
+    /** Asks for the first bytes only. A slow network is left for the player to judge. */
+    private fun opens(url: String): Boolean = try {
+        probe.newCall(okhttp3.Request.Builder().url(url).header("Range", "bytes=0-1").build())
+            .execute().use { it.isSuccessful }
+    } catch (_: java.io.IOException) { true }
+
     companion object {
+        private val probe = OkHttpClient.Builder().callTimeout(4, TimeUnit.SECONDS).build()
         @Volatile private var initialised = false
         @Synchronized private fun ensureInit() {
             if (!initialised) { NewPipe.init(OkHttpDownloader()); initialised = true }
@@ -67,7 +88,7 @@ private class OkHttpDownloader : Downloader() {
     override fun execute(request: Request): Response {
         val body = request.dataToSend()?.toRequestBody()
         val builder = okhttp3.Request.Builder().url(request.url()).method(request.httpMethod(), body)
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
         request.headers().forEach { (name, values) ->
             builder.removeHeader(name)
             values.forEach { builder.addHeader(name, it) }

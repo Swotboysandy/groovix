@@ -6,10 +6,10 @@ import { StyleSheet, TouchableOpacity, View, type StyleProp, type ViewStyle } fr
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import { useNavigation } from '@react-navigation/native';
-import { PAGE_GUTTER } from '../theme/groovix';
+import { GX_DARK, PAGE_GUTTER } from '../theme/groovix';
 
-const GLASS = 'rgba(28,28,30,0.92)';
-const EDGE = 'rgba(255,255,255,0.10)';
+const GLASS = GX_DARK.bar;
+const EDGE = GX_DARK.barEdge;
 
 /** 56dp glass back circle, shared by every pushed page. */
 export function BackCircle({ style }: { style?: StyleProp<ViewStyle> }) {

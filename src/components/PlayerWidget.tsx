@@ -30,15 +30,17 @@ import { haptic } from '../services/haptics';
 import { updateAppSettings, useAppSettings } from '../store/appSettings';
 import { translateLyrics } from '../services/lyricsTranslation';
 
-import { API, LyricLine, parseLRCString, parseTTMLString, getLastLyricsSource } from '../api';
+import { API, isLyricCredit, LyricLine, parseLRCString, parseTTMLString, getLastLyricsSource } from '../api';
 import { usePlayer, StreamQuality, formatVerifiedQuality } from '../context/PlayerContext';
+import { usePlaybackTime, usePlaybackValue } from '../services/playbackClock';
 import type { Track } from '../types';
 import { getListeningProfile, toggleLikedTrack } from '../store/listeningProfile';
 import { downloadTrackForOffline, findDownloadedTrack } from '../services/downloads';
 import { useTheme } from '../context/ThemeContext';
+import Button from './Button';
 import { useAppDialog } from '../context/DialogContext';
 import { getPrefs } from '../store/preferences';
-import { GX_TYPE } from '../theme/groovix';
+import { GX_DARK, GX_LIGHT, GX_TYPE } from '../theme/groovix';
 
 // CircleGlyph: 34dp disc at 18% white (34% when active), 19dp glyph.
 function CircleGlyph({ icon, label, onPress, active = false, big = false }: { icon: string; label: string; onPress: () => void; active?: boolean; big?: boolean }) {
@@ -354,14 +356,16 @@ const QUALITY_OPTIONS: { label: string; desc: string; value: StreamQuality }[] =
 ];
 
 const { width, height: WINDOW_HEIGHT } = Dimensions.get('window');
-// Floating tab bar pill (~72dp) + its 14dp bottom inset + 10dp gap above it.
-const TAB_BAR_HEIGHT = 96;
+// Floating tab bar pill (73dp) + its 14dp bottom inset; the mini pill then sits 8dp above it.
+const TAB_BAR_HEIGHT = 93;
 const MINI_HEIGHT = 60;
 // The player owns only the area above the persistent tab bar. Keeping the
 // expanded and minimized states in the same fixed viewport avoids the old
 // mid-drag height switch that could leave a large, empty blurred panel visible.
 const FULL_ARTWORK_SIZE = width;
 const MINI_ARTWORK_SIZE = 40;
+// The mini title and artist end 10dp before the play and next buttons.
+const MINI_TEXT_WIDTH = width - (28 + MINI_ARTWORK_SIZE + 10) - (28 + 40 + 8 + 40 + 10);
 
 const SPRING_CONFIG = { damping: 27.93, stiffness: 195, mass: 1 };
 // One 420ms ease for the sleeve collapsing into the lyrics/queue header.
@@ -389,15 +393,43 @@ const formatTime = (secs: number) => {
     return `${m}:${s < 10 ? '0' : ''}${s}`;
 };
 
+type LyricStripProps = React.ComponentProps<typeof LyricStripLine>;
+function LiveLyricStrip({ active, ...line }: Omit<LyricStripProps, 'time'> & { active: boolean }) {
+    return <LyricStripLine {...line} time={usePlaybackTime(active)} />;
+}
+
+/** Seek bar and times: the only part of the player that redraws as the song moves. */
+function Scrubber({ active, duration, onSeek, children }: { active: boolean; duration: number; onSeek: (seconds: number) => void; children?: React.ReactNode }) {
+    const time = usePlaybackTime(active);
+    const [scrubTime, setScrubTime] = useState<number | null>(null);
+    const shown = scrubTime ?? time;
+    return (
+        <>
+            <View style={styles.scrubRow}>
+                <VolumeSlider
+                    value={duration > 0 ? shown / duration : 0}
+                    onSlide={fraction => setScrubTime(fraction * duration)}
+                    onChange={fraction => { onSeek(fraction * duration); setScrubTime(null); }}
+                />
+            </View>
+            <View style={styles.timeRow}>
+                <Text style={[GX_TYPE.labelMedium, styles.timeText]}>{formatTime(shown)}</Text>
+                {children}
+                <Text style={[GX_TYPE.labelMedium, styles.timeText]}>{duration > 0 ? `-${formatTime(Math.max(0, duration - shown))}` : '--:--'}</Text>
+            </View>
+        </>
+    );
+}
+
 export default function PlayerWidget() {
     const {
-        currentTrack, isPlaying, isBuffering, currentTime, duration,
+        currentTrack, isPlaying, isBuffering, duration,
         volume, quality, togglePlayPause, seek, setVolume, setQuality, playNext,
         playPrevious, shuffle, toggleShuffle, repeatMode, cycleRepeat,
         verifiedFormat, lucidaProgress, usingFallback, queue, upNext, history, playTrack, loadMoreUpNext,
-        playFromUpNext, removeFromQueue, moveInQueue, clearQueue,
+        playFromUpNext, removeFromQueue, moveInQueue, clearQueue, isLoadingRecommendations,
     } = usePlayer();
-    const { colors } = useTheme();
+    const { colors, theme } = useTheme();
     const { showDialog } = useAppDialog();
 
     // Real, verified format of what's actually playing (null until probed) - never show a
@@ -415,14 +447,7 @@ export default function PlayerWidget() {
     const [playerExpanded, setPlayerExpanded] = useState(false);
     const playerExpandedRef = useRef(false);
     playerExpandedRef.current = playerExpanded;
-    const [scrubTime, setScrubTime] = useState<number | null>(null);
     const displayedPlaying = isPlaying;
-    const displayedTime = scrubTime ?? currentTime;
-
-    const finishScrub = useCallback((value: number) => {
-        seek(value);
-        setScrubTime(null);
-    }, [seek]);
 
     const insets = useSafeAreaInsets();
     // The space the app actually gets. On phones with on-screen nav buttons the
@@ -472,6 +497,15 @@ export default function PlayerWidget() {
     const lyricsListRef = useRef<FlatList>(null);
     const [lyricsSource, setLyricsSource] = useState<string | null>(null);
     const navigation = useNavigation<any>();
+    // Opening a page from the full player folds it away first.
+    const playerNavigation = {
+        getState: () => navigation.getState(),
+        navigate: (name: string, params?: object) => {
+            setPlayerExpanded(false);
+            dragY.value = withSpring(MINIMIZED_Y, SPRING_CONFIG);
+            navigation.navigate(name, params);
+        },
+    };
     const songMenu = useSongMenu();
     // 1 while the artwork shows, 0 while lyrics take its place.
     const lyricsOpen = useSharedValue(1);
@@ -499,13 +533,16 @@ export default function PlayerWidget() {
     // Reset download state and check if already saved when track changes
     useEffect(() => {
         downloadToken.current += 1;
+        const token = downloadToken.current;
         setDownloadProgress(0);
         setDownloadError(null);
         if (!currentTrack) { setDownloadState('idle'); return; }
         setDownloadState('idle');
         (async () => {
-            if (await findDownloadedTrack(currentTrack)) setDownloadState('done');
+            const path = await findDownloadedTrack(currentTrack).catch(() => null);
+            if (downloadToken.current === token && path) setDownloadState('done');
         })();
+        return () => { downloadToken.current += 1; };
     }, [currentTrack]);
 
     useEffect(() => {
@@ -521,6 +558,7 @@ export default function PlayerWidget() {
     const playFromQueue = useCallback((index: number) => {
         playFromUpNext(index);
     }, [playFromUpNext]);
+    const skipQueueTrack = useCallback(() => playNext(), [playNext]);
 
     // Stable list props keep the queue from re-rendering on each audio-clock tick.
     const renderQueueTrack = useCallback(({ item, index }: { item: Track; index: number }) => {
@@ -542,7 +580,7 @@ export default function PlayerWidget() {
         );
     }, [queue.length, playFromQueue, removeFromQueue]);
 
-    const confirmClearQueue = () => {
+    const confirmClearQueue = useCallback(() => {
         showDialog({
             title: 'Clear queued songs?',
             message: 'Groovix Radio recommendations will remain available.',
@@ -552,7 +590,7 @@ export default function PlayerWidget() {
                 { text: 'Clear queue', tone: 'destructive', onPress: clearQueue },
             ],
         });
-    };
+    }, [clearQueue, showDialog]);
 
     const handleDownload = async () => {
         if (!currentTrack || downloadState === 'downloading' || downloadState === 'done') return;
@@ -590,6 +628,8 @@ export default function PlayerWidget() {
 
     useEffect(() => {
         let cancelled = false;
+        setLyricsSource(null);
+        lastScrolledIndex.current = -1;
         if (!currentTrack) return;
         (async () => {
             setLyricsLoading(true);
@@ -598,34 +638,38 @@ export default function PlayerWidget() {
                 // Check for locally saved .lrc file first
                 const safeName = `${currentTrack.artist?.name || 'Unknown'} - ${currentTrack.title}`
                     .replace(/[^a-z0-9 \-]/gi, '').trim().substring(0, 60);
-                const lrcPath = `${RNFS.DownloadDirectoryPath}/${safeName}.lrc`;
-                const hasLocal = await RNFS.exists(lrcPath);
-                if (hasLocal) {
+                const downloaded = currentTrack.localPath || await findDownloadedTrack(currentTrack).catch(() => null);
+                const paths = [...new Set([
+                    ...(downloaded ? [downloaded.replace(/^file:\/\//, '').replace(/\.[^/.]+$/, '.lrc')] : []),
+                    `${RNFS.DownloadDirectoryPath}/${safeName}.lrc`,
+                ])];
+                for (const lrcPath of paths) {
+                    if (!(await RNFS.exists(lrcPath))) continue;
                     const raw = await RNFS.readFile(lrcPath, 'utf8');
                     const parsed = parseLRCString(raw);
-                    if (!cancelled && parsed.length > 0) { setLyrics(parsed); return; }
+                    if (!cancelled && parsed.length > 0) { setLyrics(parsed); setLyricsSource('Local'); return; }
                 }
+                if (cancelled) return;
                 const data = await API.getLyrics(
                     currentTrack.title, currentTrack.artist?.name || '',
                     currentTrack.album?.title || '', currentTrack.duration || 0,
                     currentTrack.isrc,
                 );
-                if (!cancelled) { setLyrics(data); setLyricsSource(getLastLyricsSource()); }
+                if (!cancelled) { setLyrics(data.filter(line => !isLyricCredit(line.text))); setLyricsSource(getLastLyricsSource()); }
             } catch { }
             finally { if (!cancelled) setLyricsLoading(false); }
         })();
         return () => { cancelled = true; };
     }, [currentTrack]);
 
-    const currentLyricIndex = useMemo(() => {
-        if (lyrics.length === 0) return -1;
-        const hasTiming = lyrics.some(l => l.time >= 0);
-        if (!hasTiming) return -1;
+    const timedLyrics = useMemo(() => lyrics.some(line => line.time >= 0), [lyrics]);
+    const currentLyricIndex = usePlaybackValue(time => {
+        if (!timedLyrics) return -1;
         for (let i = lyrics.length - 1; i >= 0; i--) {
-            if (lyrics[i].time >= 0 && currentTime >= lyrics[i].time) return i;
+            if (lyrics[i].time >= 0 && time >= lyrics[i].time) return i;
         }
         return -1;
-    }, [currentTime, lyrics]);
+    }, playerExpanded);
 
     useEffect(() => {
         if (settings.syncedLyrics && currentLyricIndex >= 0 && showLyrics && currentLyricIndex !== lastScrolledIndex.current) {
@@ -636,7 +680,7 @@ export default function PlayerWidget() {
                 });
             } catch { }
         }
-    }, [currentLyricIndex, showLyrics]);
+    }, [currentLyricIndex, showLyrics, settings.syncedLyrics, lyrics]);
 
     // A line far below the rows measured so far: jump near it, then aim again
     // once those rows exist (a seek near the end of a long song).
@@ -662,7 +706,7 @@ export default function PlayerWidget() {
             return false;
         });
         return () => sub.remove();
-    }, [dragY]);
+    }, [dragY, MINIMIZED_Y]);
 
     const closePanels = () => { setShowLyrics(false); setShowQueue(false); };
     const togglePanel = (kind: 'lyrics' | 'queue') => {
@@ -853,8 +897,10 @@ export default function PlayerWidget() {
         ),
         fontSize: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [20, 16]),
         lineHeight: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [25, 21]),
-        // Full width leaves room for the two circle glyphs on the right.
-        width: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [width - 64 - 60, width - 196])
+    }));
+    // Full width leaves room for the circle glyph on the right.
+    const textWidthStyle = useAnimatedStyle(() => ({
+        width: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [width - 64 - 60, MINI_TEXT_WIDTH]),
     }));
 
     const artistStyle = useAnimatedStyle(() => ({
@@ -865,7 +911,7 @@ export default function PlayerWidget() {
         ),
         fontSize: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [20, 14]),
         lineHeight: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [25, 19]),
-        marginTop: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [0, 1])
+        marginTop: interpolate(dragY.value / MINIMIZED_Y, [0, 1], [0, 1]),
     }));
 
     // Fade in/out logic for controls
@@ -937,7 +983,7 @@ export default function PlayerWidget() {
 
                     {/* BACKGROUNDS */}
                     <Animated.View style={[StyleSheet.absoluteFill, miniBgStyle]}>
-                        <View style={[styles.miniPill, { backgroundColor: 'rgba(30,30,32,0.94)' }]} />
+                        <View style={[styles.miniPill, { backgroundColor: theme === 'soundwave' ? GX_LIGHT.bar : GX_DARK.bar, borderColor: theme === 'soundwave' ? GX_LIGHT.barEdge : GX_DARK.barEdge }]} />
                     </Animated.View>
                     <Animated.View style={[StyleSheet.absoluteFill, bgOpacityStyle, { backgroundColor: '#000' }]}>
                         <AmbientBackground coverUrl={API.getCoverUrl(currentTrack.album?.cover, 360)} enabled={playerExpanded && !settings.reduceBlur} />
@@ -961,8 +1007,8 @@ export default function PlayerWidget() {
 
                     {/* MORPHING TEXT */}
                     <Animated.View style={[styles.textAbsolute, textInfoStyle]}>
-                        <MarqueeText text={currentTrack.title} style={styles.trackTitle} animatedStyle={titleStyle} measureStyle={styles.trackTitleFull} width={width - 64 - 60} active={playerExpanded} />
-                        <MarqueeText text={currentTrack.artist?.name || ''} style={styles.trackArtist} animatedStyle={artistStyle} measureStyle={styles.trackArtistFull} width={width - 64 - 60} active={playerExpanded} />
+                        <MarqueeText text={currentTrack.title} style={styles.trackTitle} animatedStyle={titleStyle} restStyle={textWidthStyle} measureStyle={styles.trackTitleFull} width={width - 64 - 60} active={playerExpanded} />
+                        <MarqueeText text={currentTrack.artist?.name || ''} style={styles.trackArtist} animatedStyle={artistStyle} restStyle={textWidthStyle} measureStyle={styles.trackArtistFull} width={width - 64 - 60} active={playerExpanded} />
                     </Animated.View>
 
                     {/* MINI RIGHT CONTROLS */}
@@ -1006,7 +1052,7 @@ export default function PlayerWidget() {
 
                         {/* Title-row glyphs beside the morphing text: like + more */}
                         <View style={[styles.titleGlyphs, { top: FULL_INFO_Y + 10 }]}>
-                            {!showLyrics && !showQueue && <CircleGlyph icon="ellipsis-horizontal" label="More" onPress={() => { haptic('tap'); songMenu({ kind: 'track', track: currentTrack }, navigation); }} big />}
+                            {!showLyrics && !showQueue && <CircleGlyph icon="ellipsis-horizontal" label="More" onPress={() => { haptic('tap'); songMenu({ kind: 'track', track: currentTrack }, playerNavigation); }} big />}
                         </View>
 
                         <View style={[styles.deck, { top: DECK_TOP }]}>
@@ -1022,12 +1068,12 @@ export default function PlayerWidget() {
                                             const instrumental = synced && (!line || !line.text?.trim());
                                             const text = lyricsLoading ? 'Looking for lyrics…'
                                                 : !synced ? (lyrics.length ? 'Open lyrics' : ' ')
-                                                : instrumental ? 'Instrumental' : line!.text;
+                                                : !line ? '♪' : instrumental ? 'Instrumental' : line.text;
                                             const start = line?.time ?? 0;
                                             const next = lyrics[currentLyricIndex + 1]?.time;
                                             const end = next ?? (duration > start ? duration : start + 4);
                                             const words = (line as { words?: { text: string; time: number }[] } | undefined)?.words;
-                                            return <LyricStripLine text={text} lineKey={`${currentTrack.id}-${currentLyricIndex}-${lyricsLoading}`} start={start} end={end} time={currentTime} playing={isPlaying} instrumental={instrumental || !synced} reduceMotion={settings.reduceAnimation} words={words} />;
+                                            return <LiveLyricStrip text={text} lineKey={`${currentTrack.id}-${currentLyricIndex}-${lyricsLoading}`} start={start} end={end} active={playerExpanded} playing={isPlaying && playerExpanded && !showQueue && !settings.reduceAnimation} instrumental={instrumental || !synced} reduceMotion={settings.reduceAnimation} words={words} />;
                                         })()}
                                         {lyrics.length > 0 && <Ionicons name="chevron-forward" size={14} color="rgba(255,255,255,0.5)" />}
                                     </>
@@ -1035,22 +1081,13 @@ export default function PlayerWidget() {
                             </TouchableOpacity>
 
                             {/* Scrubber */}
-                            <View style={styles.scrubRow}>
-                                <VolumeSlider
-                                    value={duration > 0 ? displayedTime / duration : 0}
-                                    onSlide={fraction => setScrubTime(fraction * duration)}
-                                    onChange={fraction => finishScrub(fraction * duration)}
-                                />
-                            </View>
-                            <View style={styles.timeRow}>
-                                <Text style={[GX_TYPE.labelMedium, styles.timeText]}>{formatTime(displayedTime)}</Text>
+                            <Scrubber active={playerExpanded} duration={duration} onSeek={seek}>
                                 {verifiedLabel ? (
                                     <TouchableOpacity onPress={() => setShowQualityModal(true)} hitSlop={8}>
                                         <Text style={[GX_TYPE.labelSmall, styles.qualityCenter]}>{verifiedLabel.toUpperCase()}</Text>
                                     </TouchableOpacity>
                                 ) : null}
-                                <Text style={[GX_TYPE.labelMedium, styles.timeText]}>-{formatTime(Math.max(0, duration - displayedTime))}</Text>
-                            </View>
+                            </Scrubber>
                             {settings.statsForNerds && verifiedFormat ? (
                                 <Text style={[GX_TYPE.labelSmall, styles.nerdStats]} numberOfLines={1}>
                                     {[
@@ -1121,21 +1158,13 @@ export default function PlayerWidget() {
                                         </TouchableScale>
 </Animated.View>
                                         <Animated.View entering={FadeIn.duration(180).delay(120)} exiting={FadeOut.duration(120)} style={styles.pill}>
-                                            <TouchableOpacity style={styles.pillSegment} accessibilityRole="button" accessibilityLabel="Audio output, this phone">
-                                                <MaterialCommunityIcons name="cellphone" size={24} color="#FFFFFF" />
-                                            </TouchableOpacity>
-                                            <View style={styles.pillDivider} />
                                             <TouchableOpacity
                                                 style={styles.pillSegment}
-                                                onPress={() => {
-                                                    setPlayerExpanded(false);
-                                                    dragY.value = withSpring(MINIMIZED_Y, SPRING_CONFIG);
-                                                    navigation.navigate('Jam');
-                                                }}
+                                                onPress={() => playerNavigation.navigate('MainTabs', { screen: 'Jam' })}
                                                 accessibilityRole="button"
                                                 accessibilityLabel="Listen together"
                                             >
-                                                <MaterialCommunityIcons name="account" size={24} color="#FFFFFF" />
+                                                <Ionicons name="radio-outline" size={24} color="#FFFFFF" />
                                             </TouchableOpacity>
                                         </Animated.View>
                                     </>
@@ -1144,7 +1173,6 @@ export default function PlayerWidget() {
                                     <Ionicons name="list" size={26} color="#FFFFFF" />
                                 </TouchableScale>
                             </View>
-                            <Text style={[GX_TYPE.labelMedium, styles.outputCaption]}>This phone</Text>
                         </View>
                     </Animated.View>
 
@@ -1167,7 +1195,7 @@ export default function PlayerWidget() {
                                         <Text style={[GX_TYPE.titleMedium, styles.lyricsHeaderTitle]} numberOfLines={1}>{currentTrack.title}</Text>
                                         <Text style={[GX_TYPE.bodyMedium, styles.lyricsHeaderArtist]} numberOfLines={1}>{currentTrack.artist?.name}</Text>
                                     </View>
-                                    <CircleGlyph icon="ellipsis-horizontal" label="More" onPress={() => { haptic('tap'); songMenu({ kind: 'track', track: currentTrack }, navigation); }} big />
+                                    <CircleGlyph icon="ellipsis-horizontal" label="More" onPress={() => { haptic('tap'); songMenu({ kind: 'track', track: currentTrack }, playerNavigation); }} big />
                                 </View>
                                 </Animated.View>
                             </GestureDetector>
@@ -1178,13 +1206,15 @@ export default function PlayerWidget() {
                                         isPlaying={isPlaying}
                                         queue={queue}
                                         upNext={upNext}
+                                        autoplayEnabled={settings.autoplay}
+                                        loadingRecommendations={isLoadingRecommendations}
                                         onJumpTo={playFromQueue}
                                         onRemove={removeFromQueue}
                                         onMove={moveInQueue}
                                         onClear={confirmClearQueue}
-                                        onSkipCurrent={() => playNext()}
+                                        onSkipCurrent={skipQueueTrack}
                                         history={settings.showQueueHistory ? history : undefined}
-                                        onPlayHistory={track => playTrack(track)}
+                                        onPlayHistory={playTrack}
                                         onLoadMore={loadMoreUpNext}
                                     />
                                 </View>
@@ -1225,7 +1255,7 @@ export default function PlayerWidget() {
                             </Text>
                         </TouchableOpacity>
                         <TouchableOpacity style={styles.qualityRow} onPress={handleLike}>
-                            <Ionicons name={isLiked ? 'star' : 'star-outline'} size={24} color="#FFFFFF" />
+                            <Ionicons name={isLiked ? 'heart' : 'heart-outline'} size={24} color="#FFFFFF" />
                             <Text style={[styles.qualityLabel, styles.menuLabel]}>{isLiked ? 'Remove from liked songs' : 'Add to liked songs'}</Text>
                         </TouchableOpacity>
                         <Text style={styles.modalTitle}>Streaming Quality</Text>
@@ -1244,13 +1274,11 @@ export default function PlayerWidget() {
                                         <Text style={styles.qualityLabel}>{opt.label}</Text>
                                         <Text style={styles.qualityDesc}>{opt.desc}</Text>
                                     </View>
-                                    {isSelected && <Ionicons name="checkmark-circle" size={22} color="#fa2d48" />}
+                                    {isSelected && <Ionicons name="checkmark-circle" size={22} color="#FA2D48" />}
                                 </TouchableOpacity>
                             );
                         })}
-                        <TouchableOpacity style={styles.modalDismiss} onPress={() => setShowQualityModal(false)}>
-                            <Text style={styles.modalDismissText}>Done</Text>
-                        </TouchableOpacity>
+                        <Button label="Done" variant="secondary" onPress={() => setShowQualityModal(false)} style={styles.modalDismiss} />
             </DraggableBottomSheet>
 
         </View>
@@ -1276,7 +1304,7 @@ const styles = StyleSheet.create({
 
     // MINI PLAYER STYLES
     miniProgressRow: { position: 'absolute', top: 0, left: 0, right: 0, height: 2, backgroundColor: 'rgba(255,255,255,0.08)' },
-    miniProgressFill: { height: 2, backgroundColor: '#fa2d48' },
+    miniProgressFill: { height: 2, backgroundColor: '#FA2D48' },
     miniPill: { position: 'absolute', left: 16, right: 16, top: 2, height: 56, borderRadius: 28, borderWidth: 0.5, borderColor: 'rgba(255,255,255,0.10)' },
     miniBtnAbsolute: { position: 'absolute', top: 9, right: 28, height: 40, flexDirection: 'row', alignItems: 'center', gap: 8 },
     miniBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
@@ -1322,7 +1350,6 @@ const styles = StyleSheet.create({
     modeSegment: { height: 44 },
     pillSegmentOn: { backgroundColor: 'rgba(255,255,255,0.10)', borderTopRightRadius: 36, borderBottomRightRadius: 36 },
     inlineQueue: { flex: 1, paddingHorizontal: 24 },
-    outputCaption: { color: 'rgba(255,255,255,0.55)', textAlign: 'center', marginTop: 10 },
     queueModes: { alignSelf: 'flex-start', marginBottom: 8 },
     menuLabel: { marginLeft: 12, marginBottom: 0 },
     lyricStrip: { flexShrink: 1, color: '#FFFFFF', fontSize: 16, lineHeight: 20 },
@@ -1340,7 +1367,7 @@ const styles = StyleSheet.create({
     modeOn: { backgroundColor: '#FFFFFF' },
     header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, marginBottom: 30, paddingHorizontal: 30 },
     qualityChip: { paddingHorizontal: 12, paddingVertical: 4, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.15)' },
-    qualityChipText: { fontFamily: 'Inter-Bold', color: '#fff', fontSize: 10, letterSpacing: 0.5 },
+    qualityChipText: { fontFamily: 'SFProDisplay-Bold', color: '#fff', fontSize: 10, letterSpacing: 0.5 },
 
     progressSection: { marginBottom: 4, paddingHorizontal: 30 },
     slider: { width: '100%', height: 32, marginHorizontal: -6 },
@@ -1355,39 +1382,39 @@ const styles = StyleSheet.create({
         justifyContent: 'center', alignItems: 'center',
         shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 8, elevation: 6,
     },
-    repeatOneDot: { position: 'absolute', top: -3, right: -4, minWidth: 13, height: 13, borderRadius: 7, backgroundColor: '#fa2d48', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 2 },
-    repeatOneText: { color: '#fff', fontSize: 8, fontFamily: 'Inter-Bold', lineHeight: 11 },
+    repeatOneDot: { position: 'absolute', top: -3, right: -4, minWidth: 13, height: 13, borderRadius: 7, backgroundColor: '#FA2D48', alignItems: 'center', justifyContent: 'center', paddingHorizontal: 2 },
+    repeatOneText: { color: '#fff', fontSize: 8, fontFamily: 'SFProDisplay-Bold', lineHeight: 11 },
     volumeRow: { flexDirection: 'row', alignItems: 'center', height: 32 },
     volumeSlider: { flex: 1, marginHorizontal: 10, height: 40 },
     footer: { flexDirection: 'row', justifyContent: 'space-evenly', alignItems: 'center', borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.1)', paddingTop: 8, paddingHorizontal: 30 },
     footerBtn: { minWidth: 88, minHeight: 52, paddingHorizontal: 10, paddingVertical: 6, alignItems: 'center', justifyContent: 'center', gap: 3 },
-    footerBtnLabel: { fontFamily: 'Inter-Medium', color: 'rgba(255,255,255,0.72)', fontSize: 10 },
+    footerBtnLabel: { fontFamily: 'SFProDisplay-Medium', color: 'rgba(255,255,255,0.72)', fontSize: 10 },
     footerBtnLabelDone: { color: '#4CAF50' },
     footerBtnLabelError: { color: '#FF6B6B' },
     footerBtnLabelLiked: { color: '#FA2D48' },
     queueCountBadge: { position: 'absolute', top: -6, right: -10, minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 4, backgroundColor: '#FA2D48', alignItems: 'center', justifyContent: 'center' },
-    queueCountText: { fontFamily: 'Inter-Bold', color: '#FFFFFF', fontSize: 9, lineHeight: 12 },
+    queueCountText: { fontFamily: 'SFProDisplay-Bold', color: '#FFFFFF', fontSize: 9, lineHeight: 12 },
 
     // UP NEXT
     queueSheet: { height: '78%', paddingHorizontal: 18 },
     queueHeader: { minHeight: 54, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 },
-    queueTitle: { fontFamily: 'Inter-Bold', color: '#FFFFFF', fontSize: 22, lineHeight: 28 },
-    queueSubtitle: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 11, lineHeight: 15, marginTop: 1 },
+    queueTitle: { fontFamily: 'SFProDisplay-Bold', color: '#FFFFFF', fontSize: 22, lineHeight: 28 },
+    queueSubtitle: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 11, lineHeight: 15, marginTop: 1 },
     clearQueueButton: { minWidth: 54, minHeight: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.07)' },
-    clearQueueText: { fontFamily: 'Inter-SemiBold', color: '#FA2D48', fontSize: 12 },
+    clearQueueText: { fontFamily: 'SFProDisplay-Semibold', color: '#FA2D48', fontSize: 12 },
     nowPlayingQueueRow: { minHeight: 70, flexDirection: 'row', alignItems: 'center', borderRadius: 16, paddingHorizontal: 10, paddingVertical: 8, marginBottom: 8, backgroundColor: 'rgba(250,45,72,0.09)', borderWidth: 1, borderColor: 'rgba(250,45,72,0.2)' },
     queueListContent: { paddingBottom: 12 },
     queueRow: { minHeight: 64, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 5, paddingVertical: 6 },
-    queueIndex: { width: 28, fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.32)', fontSize: 10 },
+    queueIndex: { width: 28, fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.32)', fontSize: 10 },
     queueCover: { width: 48, height: 48, borderRadius: 10, backgroundColor: '#292A2E', marginRight: 10 },
     queueTrackCopy: { flex: 1, minWidth: 0, marginRight: 8 },
-    queueEyebrow: { fontFamily: 'Inter-Bold', color: '#FA2D48', fontSize: 8, lineHeight: 11, marginBottom: 1 },
-    queueTrackTitle: { fontFamily: 'Inter-SemiBold', color: '#FFFFFF', fontSize: 13, lineHeight: 17 },
-    queueTrackArtist: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 10, lineHeight: 14, marginTop: 1 },
+    queueEyebrow: { fontFamily: 'SFProDisplay-Bold', color: '#FA2D48', fontSize: 8, lineHeight: 11, marginBottom: 1 },
+    queueTrackTitle: { fontFamily: 'SFProDisplay-Semibold', color: '#FFFFFF', fontSize: 13, lineHeight: 17 },
+    queueTrackArtist: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 10, lineHeight: 14, marginTop: 1 },
     queueRemoveButton: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
     queueEmptyState: { flex: 1, minHeight: 220, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 36 },
-    queueEmptyTitle: { fontFamily: 'Inter-SemiBold', color: '#FFFFFF', fontSize: 15, marginTop: 12 },
-    queueEmptySubtitle: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.45)', fontSize: 11, lineHeight: 16, textAlign: 'center', marginTop: 5 },
+    queueEmptyTitle: { fontFamily: 'SFProDisplay-Semibold', color: '#FFFFFF', fontSize: 15, marginTop: 12 },
+    queueEmptySubtitle: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.45)', fontSize: 11, lineHeight: 16, textAlign: 'center', marginTop: 5 },
     queueSkeletonGroup: { width: '100%', marginTop: 18 },
     queueSkeletonRow: { height: 50, flexDirection: 'row', alignItems: 'center', marginBottom: 9 },
     queueSkeletonCover: { width: 46, height: 46, borderRadius: 9, backgroundColor: 'rgba(255,255,255,0.12)' },
@@ -1410,18 +1437,17 @@ const styles = StyleSheet.create({
     // 34sp heavy, left aligned, white with alpha falloff.
     lyricText: { fontFamily: 'SFProDisplay-Heavy', fontSize: 34, lineHeight: 41, color: '#FFFFFF', letterSpacing: -0.8 },
     lyricsCentered: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-    lyricsEmptyText: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.3)', fontSize: 18, marginTop: 16 },
-    lyricsLoadingText: { fontFamily: 'Inter-Regular', color: '#fff', marginTop: 16 },
+    lyricsEmptyText: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.3)', fontSize: 18, marginTop: 16 },
+    lyricsLoadingText: { fontFamily: 'SFProDisplay-Regular', color: '#fff', marginTop: 16 },
     lyricsLoader: { flex: 1, justifyContent: 'center', paddingHorizontal: 32 },
     lyricsSkeletonLine: { height: 22, borderRadius: 11, marginBottom: 22, backgroundColor: 'rgba(255,255,255,0.16)' },
 
     // QUALITY MODAL
     modalSheet: { backgroundColor: '#1C1C1E', paddingHorizontal: 24, paddingBottom: 26 },
-    modalTitle: { fontFamily: 'Inter-Bold', color: '#fff', fontSize: 20, marginBottom: 20, textAlign: 'center' },
+    modalTitle: { fontFamily: 'SFProDisplay-Bold', color: '#fff', fontSize: 20, marginBottom: 20, textAlign: 'center' },
     qualityRow: { flexDirection: 'row', alignItems: 'center', padding: 16, borderRadius: 12, marginBottom: 8, backgroundColor: 'rgba(255,255,255,0.05)' },
     qualityRowActive: { backgroundColor: 'rgba(250,45,72,0.15)', borderWidth: 1, borderColor: 'rgba(250,45,72,0.3)' },
-    qualityLabel: { fontFamily: 'Inter-SemiBold', color: '#fff', fontSize: 16, marginBottom: 2 },
-    qualityDesc: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 13 },
-    modalDismiss: { marginTop: 16, alignItems: 'center', padding: 14, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.1)' },
-    modalDismissText: { fontFamily: 'Inter-SemiBold', color: '#fff', fontSize: 16 },
+    qualityLabel: { fontFamily: 'SFProDisplay-Semibold', color: '#fff', fontSize: 16, marginBottom: 2 },
+    qualityDesc: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.5)', fontSize: 13 },
+    modalDismiss: { marginTop: 16 },
 });

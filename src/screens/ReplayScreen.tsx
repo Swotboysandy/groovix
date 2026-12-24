@@ -89,14 +89,14 @@ function CreditCard({ label, value, detail, art, holder, memberSince, onPress, w
     return (
         <TouchableOpacity activeOpacity={0.9} onPress={onPress} style={[styles.card, { width, height: width / CARD_RATIO }]} accessibilityRole="button" accessibilityLabel={`${label}: ${value}`}>
             {art ? <Image source={{ uri: art }} style={StyleSheet.absoluteFill} blurRadius={34} /> : <View style={[StyleSheet.absoluteFill, { backgroundColor: '#5A1A1F' }]} />}
-            <LinearGradient colors={['rgba(0,0,0,0.18)', 'rgba(0,0,0,0.30)', 'rgba(0,0,0,0.55)']} locations={[0, 0.55, 1]} style={StyleSheet.absoluteFill} />
+            <LinearGradient colors={['rgba(0,0,0,0.42)', 'rgba(0,0,0,0.46)', 'rgba(0,0,0,0.66)']} locations={[0, 0.55, 1]} style={StyleSheet.absoluteFill} />
             <View style={styles.cardBody}>
                 <View style={styles.cardTop}>
                     <Text style={[GX_TYPE.labelSmall, styles.cardEyebrow]}>YOUR LISTENING EXPERIENCE</Text>
                     <MaterialCommunityIcons name="waves" size={30} color="#FFFFFF" />
                 </View>
                 <View style={styles.flex} />
-                <Text style={[GX_TYPE.headlineMedium, styles.cardValue]} numberOfLines={2}>{value}</Text>
+                <Text style={[GX_TYPE.headlineMedium, styles.cardValue, value.length > 9 && styles.cardValueLong]} numberOfLines={2}>{value}</Text>
                 <Text style={[GX_TYPE.labelSmall, styles.cardLabel]}>{label.toUpperCase()}</Text>
                 <View style={{ flex: 0.85 }} />
                 <View style={styles.cardFoot}>
@@ -165,7 +165,7 @@ function ReplayStories({ summary, startPage, onClose }: { summary: ReplaySummary
                 <View style={styles.storyLead}>
                     {cover(rows[0].cover, 320) ? <Image source={{ uri: cover(rows[0].cover, 320) }} style={[styles.storyLeadArt, { borderRadius: circular ? 60 : 10 }]} /> : null}
                     <View style={styles.flex}>
-                        <Text style={[GX_TYPE.headlineMedium, styles.white, { fontSize: 26 }]} numberOfLines={2}>{rows[0].title}</Text>
+                        <Text style={[GX_TYPE.headlineMedium, styles.white, { fontSize: 26, lineHeight: 32 }]} numberOfLines={2}>{rows[0].title}</Text>
                         {rows[0].subtitle ? <Text style={[GX_TYPE.bodyLarge, styles.dim]}>{rows[0].subtitle}</Text> : null}
                         <Text style={[GX_TYPE.bodyMedium, styles.dim]}>{formatListening(rows[0].ms)} · {plural(rows[0].plays, 'play', 'plays')}</Text>
                     </View>
@@ -411,12 +411,13 @@ const styles = StyleSheet.create({
     heading: { paddingHorizontal: PAGE_GUTTER + 4, paddingTop: 0, paddingBottom: 18 },
     periods: { flexDirection: 'row', borderRadius: 16, padding: 4, gap: 2, marginTop: 18 },
     periodChip: { flex: 1, alignItems: 'center', borderRadius: 12, paddingVertical: 10 },
-    cards: { paddingHorizontal: PAGE_GUTTER + 4, gap: 12 },
+    cards: { paddingHorizontal: PAGE_GUTTER, gap: 12 },
     card: { borderRadius: 18, overflow: 'hidden', elevation: 16, shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 16, shadowOffset: { width: 0, height: 8 } },
     cardBody: { flex: 1, paddingHorizontal: 18, paddingVertical: 16 },
     cardTop: { flexDirection: 'row', alignItems: 'flex-start' },
     cardEyebrow: { flex: 1, color: 'rgba(255,255,255,0.72)', letterSpacing: 1.4, fontFamily: 'SFProDisplay-Bold' },
     cardValue: { color: '#FFFFFF', fontSize: 44, lineHeight: 48, fontFamily: 'SFProDisplay-Heavy', textShadowColor: 'rgba(0,0,0,0.35)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 2 },
+    cardValueLong: { fontSize: 26, lineHeight: 30 },
     cardLabel: { color: 'rgba(255,255,255,0.65)', letterSpacing: 1.8, fontFamily: 'SFProDisplay-Bold' },
     cardFoot: { flexDirection: 'row', alignItems: 'flex-end' },
     cardDetail: { color: 'rgba(255,255,255,0.6)' },
@@ -449,7 +450,7 @@ const styles = StyleSheet.create({
     storyBrand: { flexDirection: 'row', alignItems: 'center', marginTop: 14 },
     storyBody: { flex: 1, paddingHorizontal: 20, paddingTop: 28, paddingBottom: 18 },
     headline: { color: '#FFFFFF' },
-    bigNumber: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Heavy', fontSize: 72, letterSpacing: -2 },
+    bigNumber: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Heavy', fontSize: 72, lineHeight: 86, letterSpacing: -2 },
     storyLead: { flexDirection: 'row', alignItems: 'center', gap: 16, marginTop: 18 },
     storyLeadArt: { width: 120, height: 120 },
     storyRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6, gap: 12 },

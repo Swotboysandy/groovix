@@ -2,27 +2,32 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
     View, Text, StyleSheet, TouchableOpacity, ScrollView,
-    FlatList, Image, TextInput, ActivityIndicator, Modal, NativeModules,
+    BackHandler, FlatList, Image, TextInput, ActivityIndicator, Modal, NativeModules,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/MaterialCommunityIcons';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { getPrefs, savePrefs, clearPrefs, GENRE_LIST, UserPrefs, type PlaybackQuality } from '../store/preferences';
-import { usePlayer } from '../context/PlayerContext';
+import { usePlayerSummary } from '../context/PlayerContext';
 import { useResetApp } from '../context/AppContext';
 import { APP_VERSION } from '../services/updater';
 import { useTheme } from '../context/ThemeContext';
 import type { ThemeMode } from '../theme';
 import TouchableScale from '../components/TouchableScale';
+import Button from '../components/Button';
+import { ACCENT_FILL, GX_TYPE, ON_ACCENT, PAGE_GUTTER } from '../theme/groovix';
+import { glassStyles } from '../components/GlassHeader';
+import { API } from '../api';
 import SkeletonPulse from '../components/SkeletonPulse';
-import { deleteDownloadedTrack, listDownloadedTracks, downloadTrackForOffline, downloadBaseName, DownloadCancelledError, type DownloadedTrackFile } from '../services/downloads';
+import { deleteDownloadedTrack, listDownloadedTracks, downloadTrackForOffline, downloadBaseName, DownloadCancelledError, DownloadWifiRequiredError, type DownloadedTrackFile } from '../services/downloads';
+import type { Track } from '../types';
 import { useAppDialog } from '../context/DialogContext';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
 import { importPlaylistLink } from '../services/playlistImport';
 import { deleteImportedPlaylist, getImportedPlaylists, renameImportedPlaylist, saveImportedPlaylist, type ImportedPlaylist } from '../store/importedPlaylists';
 import { getUserProfile, saveUserProfile, type UserProfile } from '../store/userProfile';
 
-const ACCENT = '#fa2d48';
+const ACCENT = '#FA2D48';
 type TrackDownloadStatus = { status: 'waiting' | 'downloading' | 'done' | 'failed'; progress: number };
 type PlaylistDownloadStatus = {
     playlistId: string;
@@ -45,7 +50,7 @@ function formatDate(d: Date): string {
 export default function ProfileScreen({ navigation, route }: any) {
     const { theme, colors, setTheme } = useTheme();
     useScreenStatusBar(theme === 'soundwave' ? 'dark-content' : 'light-content', colors.background);
-    const { playTrack, playPlaylist, quality, setQuality } = usePlayer();
+    const { playTrack, playPlaylist, quality, setQuality } = usePlayerSummary();
     const resetApp = useResetApp();
     const { showDialog } = useAppDialog();
     const [downloads, setDownloads] = useState<DownloadedTrackFile[]>([]);
@@ -106,6 +111,7 @@ export default function ProfileScreen({ navigation, route }: any) {
         if (!params?.initialTab && !params?.openPlaylistId && !params?.openImport && !params?.openEditProfile) return;
         if (params.openEditProfile) openProfileEditor();
         if (params.initialTab) setActiveTab(params.initialTab);
+        openedFromLibrary.current = !!params.openPlaylistId;
         if (params.openPlaylistId) {
             setActiveTab('playlists');
             getImportedPlaylists().then(all => setSelectedPlaylist(all.find(item => item.id === params.openPlaylistId) ?? null));
@@ -117,6 +123,19 @@ export default function ProfileScreen({ navigation, route }: any) {
         }
         navigation.setParams({ initialTab: undefined, openPlaylistId: undefined, openImport: undefined, openEditProfile: undefined });
     }, [navigation, route?.params]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // This page is a hidden tab, so "back" has to name where it goes: out of an
+    // open playlist first (unless Library opened it directly), then to Library.
+    const openedFromLibrary = useRef(false);
+    const goBack = useCallback(() => {
+        if (selectedPlaylist && !openedFromLibrary.current) setSelectedPlaylist(null);
+        else { openedFromLibrary.current = false; setSelectedPlaylist(null); navigation.navigate('Library'); }
+        return true;
+    }, [navigation, selectedPlaylist]);
+    useFocusEffect(useCallback(() => {
+        const subscription = BackHandler.addEventListener('hardwareBackPress', goBack);
+        return () => subscription.remove();
+    }, [goBack]));
 
     const importLink = async () => {
         if (!playlistUrl.trim() || importing) return;
@@ -138,12 +157,14 @@ export default function ProfileScreen({ navigation, route }: any) {
     };
 
     const playImported = (playlist: ImportedPlaylist, startIndex = 0) => {
-        const playableIndex = playlist.tracks.findIndex((item, index) => index >= startIndex && item.resolved);
-        const selected = playableIndex >= 0 ? playlist.tracks[playableIndex].resolved : undefined;
-        if (!selected) return;
-        // One queue update instead of a full-array copy/state update per song.
-        const upcoming = playlist.tracks.slice(playableIndex).flatMap(item => item.resolved ? [item.resolved] : []);
-        playPlaylist(upcoming);
+        const playable: Track[] = [];
+        let playableIndex = -1;
+        for (const [index, item] of playlist.tracks.entries()) {
+            if (!item.resolved) continue;
+            if (playableIndex < 0 && index >= startIndex) playableIndex = playable.length;
+            playable.push(item.resolved);
+        }
+        if (playableIndex >= 0) playPlaylist(playable, playableIndex);
     };
 
     const isTrackDownloaded = (track: ImportedPlaylist['tracks'][number]) =>
@@ -180,7 +201,14 @@ export default function ProfileScreen({ navigation, route }: any) {
                 completed += 1;
                 setTrackDownloads(current => ({ ...current, [key]: { status: 'done', progress: 1 } }));
             } catch (error) {
-                if (error instanceof DownloadCancelledError || cancelPlaylistDownload.current) break;
+                if (error instanceof DownloadWifiRequiredError && !cancelPlaylistDownload.current) {
+                    cancelPlaylistDownload.current = true;
+                    showDialog({ title: 'Wi-Fi needed', message: error.message, icon: 'wifi-outline' });
+                }
+                if (error instanceof DownloadCancelledError || cancelPlaylistDownload.current) {
+                    setTrackDownloads(current => ({ ...current, [key]: { status: 'waiting', progress: 0 } }));
+                    break;
+                }
                 failed += 1;
                 setTrackDownloads(current => ({ ...current, [key]: { status: 'failed', progress: 0 } }));
             }
@@ -298,7 +326,7 @@ export default function ProfileScreen({ navigation, route }: any) {
     };
 
     const setLanguage = async (lang: 'english' | 'hindi' | 'both') => {
-        const updated = { genres: prefs?.genres ?? [], artists: prefs?.artists ?? [], language: lang, theme: prefs?.theme };
+        const updated = { ...(prefs ?? { genres: [], artists: [] }), language: lang };
         setPrefs(updated);
         await savePrefs(updated);
     };
@@ -337,6 +365,12 @@ export default function ProfileScreen({ navigation, route }: any) {
 
     return (
         <SafeAreaView style={[s.root, { backgroundColor: colors.background }]} edges={['top']}>
+            <View style={[glassStyles.backBar, s.backBar]}>
+                <TouchableOpacity style={glassStyles.circle} activeOpacity={0.8} onPress={goBack} accessibilityRole="button" accessibilityLabel="Back">
+                    <Ionicons name="arrow-back" size={28} color="#FFFFFF" />
+                </TouchableOpacity>
+            </View>
+            {!(activeTab === 'playlists' && selectedPlaylist) && <>
             {/* ── HEADER ── */}
             <View style={s.header}>
                 <TouchableScale style={[s.avatarCircle, { backgroundColor: colors.surface, borderColor: colors.border }]} onPress={openProfileEditor} activeScale={0.94} accessibilityRole="button" accessibilityLabel="Edit profile photo and name">
@@ -388,6 +422,8 @@ export default function ProfileScreen({ navigation, route }: any) {
                 </TouchableOpacity>
             </View>
 
+            </>}
+
             {/* ── DOWNLOADS ── */}
             {activeTab === 'downloads' && (
                 loadingDownloads ? (
@@ -407,17 +443,14 @@ export default function ProfileScreen({ navigation, route }: any) {
                         <Icon name="download-off" size={52} color={colors.textSecondary} />
                         <Text style={[s.emptyText, { color: colors.text }]}>No downloads yet</Text>
                         <Text style={[s.emptySub, { color: colors.textMuted }]}>Open a song, then tap Download for offline listening.</Text>
-                        <TouchableScale style={[s.browseButton, { backgroundColor: colors.primary }]} onPress={() => navigation.navigate('ListenNow')} activeScale={0.96} accessibilityRole="button" accessibilityLabel="Browse songs to download">
-                            <Ionicons name="musical-notes-outline" size={17} color={colors.background} />
-                            <Text style={[s.browseButtonText, { color: colors.background }]}>Browse songs</Text>
-                        </TouchableScale>
+                        <Button label="Browse songs" icon="musical-notes" size="medium" onPress={() => navigation.navigate('ListenNow')} accessibilityLabel="Browse songs to download" style={s.browseButton} />
                     </View>
                 ) : (
                     <FlatList
                         data={downloads}
                         keyExtractor={f => f.path}
                         showsVerticalScrollIndicator={false}
-                        contentContainerStyle={{ paddingBottom: 100 }}
+                        contentContainerStyle={{ paddingBottom: 180 }}
                         renderItem={({ item }) => (
                             <TouchableOpacity style={[s.dlRow, { backgroundColor: colors.surface }]} onPress={() => playFile(item)} activeOpacity={0.75}>
                                 {item.coverPath ? <Image source={{ uri: `file://${item.coverPath}` }} style={s.dlCover} /> : (
@@ -441,10 +474,6 @@ export default function ProfileScreen({ navigation, route }: any) {
                 <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={s.playlistContent}>
                     {selectedPlaylist ? (
                         <View>
-                            <TouchableOpacity style={s.playlistBack} onPress={() => setSelectedPlaylist(null)}>
-                                <Ionicons name="chevron-back" size={21} color={colors.text} />
-                                <Text style={[s.playlistBackText, { color: colors.text }]}>Playlists</Text>
-                            </TouchableOpacity>
                             <View style={s.playlistHero}>
                                 {selectedPlaylist.cover ? <Image source={{ uri: selectedPlaylist.cover }} style={s.playlistHeroCover} /> : <View style={[s.playlistHeroCover, s.playlistCoverFallback]}><Icon name="playlist-music" size={58} color="#fff" /></View>}
                                 <View style={s.playlistTitleRow}>
@@ -453,12 +482,12 @@ export default function ProfileScreen({ navigation, route }: any) {
                                         <Ionicons name="pencil-outline" size={17} color={colors.textMuted} />
                                     </TouchableOpacity>
                                 </View>
-                                <Text style={[s.playlistHeroMeta, { color: colors.textMuted }]}>{selectedPlaylist.tracks.length} songs · {selectedPlaylist.tracks.filter(track => track.resolved).length} available · {selectedPlaylist.platform}</Text>
+                                <Text style={[s.playlistHeroMeta, { color: colors.textMuted }]}>{selectedPlaylist.tracks.length} songs · {selectedPlaylist.tracks.filter(track => track.resolved).length} available · {selectedPlaylist.platform.charAt(0).toUpperCase() + selectedPlaylist.platform.slice(1)}</Text>
                                 <View style={s.heroActions}>
-                                    <TouchableScale style={[s.heroPlayButton, { backgroundColor: colors.text }]} onPress={() => playImported(selectedPlaylist)} activeScale={0.92} accessibilityRole="button" accessibilityLabel={`Play ${selectedPlaylist.title}`}>
-                                        <Ionicons name="play" size={24} color={colors.background} />
+                                    <TouchableScale style={[s.heroPlayButton, { backgroundColor: ACCENT_FILL }]} onPress={() => playImported(selectedPlaylist)} activeScale={0.92} accessibilityRole="button" accessibilityLabel={`Play ${selectedPlaylist.title}`}>
+                                        <Ionicons name="play" size={24} color={ON_ACCENT} />
                                     </TouchableScale>
-                                    <TouchableScale style={[s.downloadAllButton, { backgroundColor: colors.surface, borderColor: colors.border }]} onPress={() => downloadPlaylist(selectedPlaylist)} disabled={playlistDownload?.status === 'downloading'} activeScale={0.95} accessibilityRole="button" accessibilityLabel={`Download all songs from ${selectedPlaylist.title}`}>
+                                    <TouchableScale style={[s.downloadAllButton, { backgroundColor: colors.surfaceLight }]} onPress={() => downloadPlaylist(selectedPlaylist)} disabled={playlistDownload?.status === 'downloading'} activeScale={0.95} accessibilityRole="button" accessibilityLabel={`Download all songs from ${selectedPlaylist.title}`}>
                                         <Ionicons name={selectedPlaylist.tracks.filter(isTrackDownloaded).length === selectedPlaylist.tracks.filter(item => item.resolved).length ? 'checkmark-circle' : 'download-outline'} size={19} color={colors.text} />
                                         <Text style={[s.downloadAllText, { color: colors.text }]}>{selectedPlaylist.tracks.filter(isTrackDownloaded).length === selectedPlaylist.tracks.filter(item => item.resolved).length ? 'Downloaded' : 'Download all'}</Text>
                                     </TouchableScale>
@@ -484,22 +513,19 @@ export default function ProfileScreen({ navigation, route }: any) {
                             <View style={s.playlistTracks}>
                                 {selectedPlaylist.tracks.map((track, index) => (
                                     <TouchableOpacity key={`${selectedPlaylist.id}-${track.resolved?.id || `${track.title}-${track.artist}`}-${index}`} style={s.importedTrack} onPress={() => track.resolved && playImported(selectedPlaylist, index)} disabled={!track.resolved} activeOpacity={0.7}>
-                                        <Text style={[s.trackNumber, { color: colors.textMuted }]}>{String(index + 1).padStart(2, '0')}</Text>
+                                        {track.resolved?.album?.cover ? <Image source={{ uri: API.getCoverUrl(track.resolved.album.cover, 160) }} style={[s.importedTrackArt, { backgroundColor: colors.surface }]} /> : <View style={[s.importedTrackArt, s.importedTrackNoArt, { backgroundColor: colors.surface }]}><Ionicons name="musical-notes" size={20} color={colors.textMuted} /></View>}
                                         <View style={{ flex: 1 }}>
                                             <Text style={[s.importedTrackTitle, { color: track.resolved ? colors.text : colors.textMuted }]} numberOfLines={1}>{track.title}</Text>
                                             <Text style={[s.importedTrackArtist, { color: colors.textMuted }]} numberOfLines={1}>{track.artist}{track.resolved ? '' : ' · Unavailable'}</Text>
                                         </View>
                                         {track.resolved && trackDownloads[String(track.resolved.id)]?.status === 'downloading' ? <Text style={[s.trackDownloadPercent, { color: colors.text }]}>{Math.round(trackDownloads[String(track.resolved.id)].progress * 100)}%</Text>
                                             : track.resolved && (isTrackDownloaded(track) || trackDownloads[String(track.resolved.id)]?.status === 'done') ? <Ionicons name="checkmark-circle" size={18} color="#4CAF50" />
-                                                : track.resolved && trackDownloads[String(track.resolved.id)]?.status === 'failed' ? <Ionicons name="alert-circle-outline" size={18} color="#ff5a67" />
+                                                : track.resolved && trackDownloads[String(track.resolved.id)]?.status === 'failed' ? <Ionicons name="alert-circle-outline" size={18} color="#FF5A67" />
                                                     : <Ionicons name={track.resolved ? 'play-outline' : 'remove-outline'} size={18} color={colors.textMuted} />}
                                     </TouchableOpacity>
                                 ))}
                             </View>
-                            <TouchableOpacity style={s.deletePlaylist} onPress={() => removeImported(selectedPlaylist)}>
-                                <Ionicons name="trash-outline" size={16} color="#ff5a67" />
-                                <Text style={s.deletePlaylistText}>Delete from this phone</Text>
-                            </TouchableOpacity>
+                            <Button label="Delete from this phone" icon="trash-outline" variant="danger" size="medium" onPress={() => removeImported(selectedPlaylist)} style={s.deletePlaylist} />
                         </View>
                     ) : <>
                         <View style={s.playlistSectionHeader}>
@@ -507,10 +533,7 @@ export default function ProfileScreen({ navigation, route }: any) {
                                 <Text style={[s.playlistSectionTitle, { color: colors.text }]}>Your playlists</Text>
                                 <Text style={[s.playlistSectionSubtitle, { color: colors.textMuted }]}>Saved on this phone</Text>
                             </View>
-                            <TouchableScale style={[s.openImportButton, { backgroundColor: colors.text }]} onPress={() => setImportModalVisible(true)} activeScale={0.94}>
-                                <Ionicons name="add" size={19} color={colors.background} />
-                                <Text style={[s.openImportText, { color: colors.background }]}>Import</Text>
-                            </TouchableScale>
+                            <Button label="Import" icon="add" size="medium" onPress={() => setImportModalVisible(true)} />
                         </View>
                         {playlists.length === 0 ? (
                         <View style={s.playlistEmpty}>
@@ -519,10 +542,10 @@ export default function ProfileScreen({ navigation, route }: any) {
                             <Text style={[s.emptySub, { color: colors.textMuted, textAlign: 'center' }]}>Import a public playlist link to keep it here.</Text>
                         </View>
                         ) : <View style={s.playlistGrid}>{playlists.map(playlist => (
-                            <TouchableOpacity key={playlist.id} style={s.playlistTile} activeOpacity={0.78} onPress={() => setSelectedPlaylist(playlist)}>
+                            <TouchableOpacity key={playlist.id} style={s.playlistTile} activeOpacity={0.78} onPress={() => { openedFromLibrary.current = false; setSelectedPlaylist(playlist); }}>
                                 {playlist.cover ? <Image source={{ uri: playlist.cover }} style={s.playlistTileCover} /> : <View style={[s.playlistTileCover, s.playlistCoverFallback]}><Icon name="playlist-music" size={38} color="#fff" /></View>}
                                 <Text style={[s.playlistTileTitle, { color: colors.text }]} numberOfLines={1}>{playlist.title}</Text>
-                                <Text style={[s.playlistTileMeta, { color: colors.textMuted }]} numberOfLines={1}>{playlist.tracks.length} songs · {playlist.platform}</Text>
+                                <Text style={[s.playlistTileMeta, { color: colors.textMuted }]} numberOfLines={1}>{playlist.tracks.length} songs · {playlist.platform.charAt(0).toUpperCase() + playlist.platform.slice(1)}</Text>
                             </TouchableOpacity>
                         ))}</View>}
                     </>}
@@ -531,7 +554,7 @@ export default function ProfileScreen({ navigation, route }: any) {
 
             {/* ── PREFERENCES ── */}
             {activeTab === 'preferences' && (
-                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 100 }}>
+                <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 180 }}>
                     <Text style={[s.sectionLabel, { color: colors.textMuted }]}>Language</Text>
                     <View style={s.langRow}>
                         {(['english', 'hindi', 'both'] as const).map(lang => {
@@ -639,10 +662,7 @@ export default function ProfileScreen({ navigation, route }: any) {
                         <Text style={[s.aboutVersion, { color: colors.textMuted }]}>v{APP_VERSION}</Text>
                     </View>
 
-                    <TouchableOpacity style={s.resetBtn} onPress={handleReset} activeOpacity={0.8}>
-                        <Icon name="refresh" size={18} color="#ff4d4d" style={{ marginRight: 8 }} />
-                        <Text style={s.resetBtnText}>Reset Profile & Preferences</Text>
-                    </TouchableOpacity>
+                    <Button label="Reset profile and preferences" icon="refresh" variant="danger" onPress={handleReset} style={s.resetBtn} />
                 </ScrollView>
             )}
             <Modal visible={profileModalVisible} transparent animationType="fade" onRequestClose={() => !profileSaving && setProfileModalVisible(false)} statusBarTranslucent>
@@ -673,9 +693,7 @@ export default function ProfileScreen({ navigation, route }: any) {
                             <Ionicons name="person-outline" size={19} color={colors.textMuted} />
                             <TextInput value={draftProfileName} onChangeText={setDraftProfileName} placeholder="Your name" placeholderTextColor={colors.textMuted} autoCapitalize="words" autoCorrect maxLength={40} selectTextOnFocus style={[s.linkInput, { color: colors.text }]} onSubmitEditing={saveProfileEditor} />
                         </View>
-                        <TouchableScale style={[s.modalImportButton, { backgroundColor: colors.text }, (!draftProfileName.trim() || profileSaving) && { opacity: 0.45 }]} onPress={saveProfileEditor} disabled={!draftProfileName.trim() || profileSaving} activeScale={0.97}>
-                            {profileSaving ? <ActivityIndicator size="small" color={colors.background} /> : <Text style={[s.modalImportText, { color: colors.background }]}>Save profile</Text>}
-                        </TouchableScale>
+                        <Button label="Save profile" onPress={saveProfileEditor} disabled={!draftProfileName.trim() || profileSaving} loading={profileSaving} style={s.modalImportButton} />
                     </View>
                 </View>
             </Modal>
@@ -697,9 +715,7 @@ export default function ProfileScreen({ navigation, route }: any) {
                             <TextInput value={playlistUrl} onChangeText={setPlaylistUrl} placeholder="Paste playlist link" placeholderTextColor={colors.textMuted} autoCapitalize="none" autoCorrect={false} keyboardType="url" editable={!importing} style={[s.linkInput, { color: colors.text }]} onSubmitEditing={importLink} />
                         </View>
                         {importing && <View style={s.importStatus}><ActivityIndicator size="small" color={colors.primary} /><Text style={[s.progressText, { color: colors.textMuted }]}>{importProgress}</Text></View>}
-                        <TouchableScale style={[s.modalImportButton, { backgroundColor: colors.text }, (!playlistUrl.trim() || importing) && { opacity: 0.45 }]} onPress={importLink} disabled={!playlistUrl.trim() || importing} activeScale={0.97}>
-                            <Text style={[s.modalImportText, { color: colors.background }]}>{importing ? 'Importing…' : 'Import playlist'}</Text>
-                        </TouchableScale>
+                        <Button label="Import playlist" onPress={importLink} disabled={!playlistUrl.trim() || importing} loading={importing} style={s.modalImportButton} />
                     </View>
                 </View>
             </Modal>
@@ -720,9 +736,7 @@ export default function ProfileScreen({ navigation, route }: any) {
                             <Ionicons name="pencil-outline" size={19} color={colors.textMuted} />
                             <TextInput value={renameTitle} onChangeText={setRenameTitle} placeholder="Playlist name" placeholderTextColor={colors.textMuted} autoCapitalize="sentences" autoCorrect maxLength={80} selectTextOnFocus style={[s.linkInput, { color: colors.text }]} onSubmitEditing={saveRename} />
                         </View>
-                        <TouchableScale style={[s.modalImportButton, { backgroundColor: colors.text }, !renameTitle.trim() && { opacity: 0.45 }]} onPress={saveRename} disabled={!renameTitle.trim()} activeScale={0.97}>
-                            <Text style={[s.modalImportText, { color: colors.background }]}>Save name</Text>
-                        </TouchableScale>
+                        <Button label="Save name" onPress={saveRename} disabled={!renameTitle.trim()} style={s.modalImportButton} />
                     </View>
                 </View>
             </Modal>
@@ -735,7 +749,7 @@ const s = StyleSheet.create({
 
     header: {
         flexDirection: 'row', alignItems: 'center',
-        paddingHorizontal: 20, paddingTop: 12, paddingBottom: 16,
+        paddingHorizontal: PAGE_GUTTER, paddingTop: 12, paddingBottom: 16,
     },
     avatarCircle: {
         width: 56, height: 56, borderRadius: 28,
@@ -745,13 +759,13 @@ const s = StyleSheet.create({
     },
     avatarImage: { width: '100%', height: '100%', borderRadius: 28 },
     avatarEditBadge: { position: 'absolute', right: -2, bottom: -2, width: 22, height: 22, borderRadius: 11, borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
-    userName: { fontFamily: 'Inter-Bold', color: '#fff', fontSize: 20 },
-    userSub: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.4)', fontSize: 13, marginTop: 2 },
+    userName: { fontFamily: 'SFProDisplay-Bold', color: '#fff', fontSize: 20 },
+    userSub: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.4)', fontSize: 13, marginTop: 2 },
     themeToggle: { minWidth: 72, minHeight: 40, borderRadius: 20, borderWidth: 1, paddingHorizontal: 11, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 },
-    themeToggleText: { fontFamily: 'Inter-SemiBold', fontSize: 12 },
+    themeToggleText: { fontFamily: 'SFProDisplay-Semibold', fontSize: 12 },
 
     tabs: {
-        flexDirection: 'row', marginHorizontal: 20, marginBottom: 16,
+        flexDirection: 'row', marginHorizontal: PAGE_GUTTER, marginBottom: 16,
         backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 1,
         borderRadius: 12, padding: 4,
     },
@@ -760,75 +774,70 @@ const s = StyleSheet.create({
         paddingVertical: 9, borderRadius: 9,
     },
     tabActive: { backgroundColor: 'rgba(255,255,255,0.1)' },
-    tabText: { fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.45)', fontSize: 13.5 },
-    tabTextActive: { fontFamily: 'Inter-SemiBold', color: '#fff' },
-    playlistContent: { paddingBottom: 110 },
-    linkInput: { flex: 1, fontFamily: 'Inter-Regular', fontSize: 13, paddingVertical: 0 },
-    progressText: { fontFamily: 'Inter-Medium', fontSize: 12 },
-    playlistSectionHeader: { paddingHorizontal: 20, paddingTop: 4, paddingBottom: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    playlistSectionTitle: { fontFamily: 'Inter-Bold', fontSize: 22, letterSpacing: -0.4 },
-    playlistSectionSubtitle: { fontFamily: 'Inter-Regular', fontSize: 12, marginTop: 3 },
-    openImportButton: { minHeight: 42, paddingHorizontal: 15, borderRadius: 12, flexDirection: 'row', alignItems: 'center', gap: 5 },
-    openImportText: { fontFamily: 'Inter-SemiBold', fontSize: 13 },
+    tabText: { fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.45)', fontSize: 13.5 },
+    tabTextActive: { fontFamily: 'SFProDisplay-Semibold', color: '#fff' },
+    playlistContent: { paddingBottom: 180 },
+    linkInput: { flex: 1, fontFamily: 'SFProDisplay-Regular', fontSize: 13, paddingVertical: 0 },
+    progressText: { fontFamily: 'SFProDisplay-Medium', fontSize: 12 },
+    playlistSectionHeader: { paddingHorizontal: PAGE_GUTTER, paddingTop: 4, paddingBottom: 20, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+    playlistSectionTitle: { fontFamily: 'SFProDisplay-Bold', fontSize: 22, letterSpacing: -0.4 },
+    playlistSectionSubtitle: { fontFamily: 'SFProDisplay-Regular', fontSize: 12, marginTop: 3 },
     playlistEmpty: { paddingHorizontal: 42, paddingVertical: 48, alignItems: 'center', gap: 7 },
-    playlistGrid: { paddingHorizontal: 20, flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 22 },
+    playlistGrid: { paddingHorizontal: PAGE_GUTTER, flexDirection: 'row', flexWrap: 'wrap', columnGap: 14, rowGap: 22 },
     playlistTile: { width: '47.8%' },
     playlistTileCover: { width: '100%', aspectRatio: 1, borderRadius: 14 },
-    playlistTileTitle: { fontFamily: 'Inter-SemiBold', fontSize: 14, marginTop: 9 },
-    playlistTileMeta: { fontFamily: 'Inter-Regular', fontSize: 11.5, marginTop: 3, textTransform: 'capitalize' },
+    playlistTileTitle: { ...GX_TYPE.titleMedium, marginTop: 9 },
+    playlistTileMeta: { ...GX_TYPE.bodyMedium, marginTop: 3 },
     playlistCoverFallback: { backgroundColor: '#273043', alignItems: 'center', justifyContent: 'center' },
-    playlistBack: { marginHorizontal: 14, minHeight: 42, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center' },
-    playlistBackText: { fontFamily: 'Inter-SemiBold', fontSize: 14 },
+    backBar: { paddingBottom: 8 },
     playlistHero: { alignItems: 'center', paddingHorizontal: 24, paddingTop: 8, paddingBottom: 18 },
     playlistHeroCover: { width: 176, height: 176, borderRadius: 18 },
     playlistTitleRow: { marginTop: 17, paddingLeft: 42, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9 },
-    playlistHeroTitle: { flexShrink: 1, fontFamily: 'Inter-Bold', fontSize: 23, letterSpacing: -0.5, textAlign: 'center' },
+    playlistHeroTitle: { flexShrink: 1, fontFamily: 'SFProDisplay-Bold', fontSize: 23, letterSpacing: -0.5, textAlign: 'center' },
     renameButton: { width: 34, height: 34, borderRadius: 10, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-    playlistHeroMeta: { fontFamily: 'Inter-Regular', fontSize: 12, textTransform: 'capitalize', textAlign: 'center', marginTop: 5 },
+    playlistHeroMeta: { ...GX_TYPE.bodyMedium,  textAlign: 'center', marginTop: 5 },
     heroActions: { marginTop: 16, flexDirection: 'row', alignItems: 'center', gap: 10 },
     heroPlayButton: { width: 50, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', paddingLeft: 2 },
-    downloadAllButton: { height: 50, paddingHorizontal: 16, borderRadius: 15, borderWidth: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-    downloadAllText: { fontFamily: 'Inter-SemiBold', fontSize: 13 },
+    downloadAllButton: { height: 50, paddingHorizontal: 18, borderRadius: 25, borderWidth: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
+    downloadAllText: { fontFamily: 'SFProDisplay-Semibold', fontSize: 13 },
     playlistDownloadCard: { marginHorizontal: 20, marginBottom: 13, padding: 14, borderRadius: 14, borderWidth: 1 },
     downloadStatusHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-    downloadStatusTitle: { fontFamily: 'Inter-SemiBold', fontSize: 14 },
-    downloadStatusSub: { fontFamily: 'Inter-Regular', fontSize: 11.5, marginTop: 3 },
+    downloadStatusTitle: { fontFamily: 'SFProDisplay-Semibold', fontSize: 14 },
+    downloadStatusSub: { fontFamily: 'SFProDisplay-Regular', fontSize: 11.5, marginTop: 3 },
     cancelDownloadButton: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
     playlistProgressTrack: { height: 6, borderRadius: 3, marginTop: 13, overflow: 'hidden' },
     playlistProgressFill: { height: '100%', borderRadius: 3 },
-    downloadCount: { fontFamily: 'Inter-Medium', fontSize: 11, marginTop: 8 },
-    playlistTracks: { paddingHorizontal: 20, paddingBottom: 8 },
-    importedTrack: { minHeight: 56, flexDirection: 'row', alignItems: 'center', gap: 11 },
-    trackNumber: { width: 22, fontFamily: 'Inter-Medium', fontSize: 11 },
-    importedTrackTitle: { fontFamily: 'Inter-SemiBold', fontSize: 13 },
-    importedTrackArtist: { fontFamily: 'Inter-Regular', fontSize: 11, marginTop: 2 },
-    trackDownloadPercent: { width: 38, textAlign: 'right', fontFamily: 'Inter-SemiBold', fontSize: 11.5 },
+    downloadCount: { fontFamily: 'SFProDisplay-Medium', fontSize: 11, marginTop: 8 },
+    playlistTracks: { paddingHorizontal: PAGE_GUTTER, paddingBottom: 8 },
+    importedTrack: { minHeight: 64, flexDirection: 'row', alignItems: 'center', gap: 11 },
+    importedTrackArt: { width: 48, height: 48, borderRadius: 8 },
+    importedTrackNoArt: { alignItems: 'center', justifyContent: 'center' },
+    importedTrackTitle: { ...GX_TYPE.titleMedium },
+    importedTrackArtist: { ...GX_TYPE.bodyMedium },
+    trackDownloadPercent: { width: 38, textAlign: 'right', fontFamily: 'SFProDisplay-Semibold', fontSize: 11.5 },
     deletePlaylist: { minHeight: 43, marginTop: 3, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-    deletePlaylistText: { color: '#ff5a67', fontFamily: 'Inter-SemiBold', fontSize: 12 },
     modalBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.58)' },
     importModal: { borderWidth: 1, borderBottomWidth: 0, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 20, paddingTop: 22, paddingBottom: 30 },
     modalHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 14 },
-    modalTitle: { fontFamily: 'Inter-Bold', fontSize: 21, letterSpacing: -0.35 },
-    modalSubtitle: { fontFamily: 'Inter-Regular', fontSize: 12.5, lineHeight: 18, marginTop: 5 },
+    modalTitle: { fontFamily: 'SFProDisplay-Bold', fontSize: 21, letterSpacing: -0.35 },
+    modalSubtitle: { fontFamily: 'SFProDisplay-Regular', fontSize: 12.5, lineHeight: 18, marginTop: 5 },
     modalInput: { height: 52, borderWidth: 1, borderRadius: 13, marginTop: 20, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center', gap: 10 },
     importStatus: { minHeight: 42, paddingTop: 13, flexDirection: 'row', alignItems: 'center', gap: 9 },
-    modalImportButton: { minHeight: 50, borderRadius: 13, marginTop: 16, alignItems: 'center', justifyContent: 'center' },
-    modalImportText: { fontFamily: 'Inter-SemiBold', fontSize: 14 },
+    modalImportButton: { marginTop: 16 },
     profilePhotoSection: { alignItems: 'center', paddingTop: 22, paddingBottom: 7 },
     profilePhotoPreview: { width: 104, height: 104, borderRadius: 52, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
     profilePhotoImage: { width: '100%', height: '100%', borderRadius: 52 },
     profilePhotoCamera: { position: 'absolute', right: 1, bottom: 1, width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
     photoAction: { minHeight: 34, justifyContent: 'center', paddingHorizontal: 10 },
-    photoActionText: { fontFamily: 'Inter-SemiBold', fontSize: 13, marginTop: 5 },
-    removePhotoText: { color: '#ff5a67', fontFamily: 'Inter-Medium', fontSize: 12 },
-    profileFieldLabel: { fontFamily: 'Inter-SemiBold', fontSize: 11.5, marginTop: 7, textTransform: 'uppercase', letterSpacing: 0.6 },
+    photoActionText: { fontFamily: 'SFProDisplay-Semibold', fontSize: 13, marginTop: 5 },
+    removePhotoText: { color: '#FF5A67', fontFamily: 'SFProDisplay-Medium', fontSize: 12 },
+    profileFieldLabel: { fontFamily: 'SFProDisplay-Semibold', fontSize: 11.5, marginTop: 7, textTransform: 'uppercase', letterSpacing: 0.6 },
     profileNameInput: { marginTop: 8 },
 
     centered: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10 },
-    emptyText: { fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.5)', fontSize: 16, marginTop: 8 },
-    emptySub: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.25)', fontSize: 13 },
-    browseButton: { minHeight: 44, marginTop: 10, paddingHorizontal: 18, borderRadius: 22, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7 },
-    browseButtonText: { fontFamily: 'Inter-SemiBold', fontSize: 13 },
+    emptyText: { fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.5)', fontSize: 16, marginTop: 8 },
+    emptySub: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.25)', fontSize: 13 },
+    browseButton: { marginTop: 10 },
 
     dlRow: {
         flexDirection: 'row', alignItems: 'center',
@@ -844,9 +853,9 @@ const s = StyleSheet.create({
         alignItems: 'center', justifyContent: 'center',
     },
     dlCover: { width: 44, height: 44, borderRadius: 10 },
-    dlTitle: { fontFamily: 'Inter-SemiBold', color: '#fff', fontSize: 14 },
-    dlArtist: { fontFamily: 'Inter-Regular', fontSize: 11, marginTop: 1 },
-    dlMeta: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.35)', fontSize: 12, marginTop: 2 },
+    dlTitle: { ...GX_TYPE.titleMedium, color: '#fff' },
+    dlArtist: { ...GX_TYPE.bodyMedium },
+    dlMeta: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.35)', fontSize: 12, marginTop: 2 },
     downloadSkeletonGroup: { paddingHorizontal: 20 },
     downloadSkeletonRow: { height: 72, borderRadius: 14, marginTop: 6, paddingHorizontal: 14, flexDirection: 'row', alignItems: 'center' },
     downloadSkeletonCover: { width: 44, height: 44, borderRadius: 10 },
@@ -855,7 +864,7 @@ const s = StyleSheet.create({
     downloadSkeletonMeta: { width: '36%', height: 8, borderRadius: 4, marginTop: 9 },
 
     sectionLabel: {
-        fontFamily: 'Inter-Bold', color: 'rgba(255,255,255,0.4)', fontSize: 12,
+        fontFamily: 'SFProDisplay-Bold', color: 'rgba(255,255,255,0.4)', fontSize: 12,
         letterSpacing: 0.8, textTransform: 'uppercase',
         marginHorizontal: 20, marginBottom: 12,
     },
@@ -866,7 +875,7 @@ const s = StyleSheet.create({
         alignItems: 'center', justifyContent: 'center',
         borderWidth: 1.5, borderColor: 'transparent',
     },
-    genreCircleLabel: { fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.45)', fontSize: 11, marginTop: 6, textAlign: 'center' },
+    genreCircleLabel: { fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.45)', fontSize: 11, marginTop: 6, textAlign: 'center' },
 
     langRow: { flexDirection: 'row', paddingHorizontal: 20, gap: 10, marginBottom: 8 },
     langChip: {
@@ -876,8 +885,8 @@ const s = StyleSheet.create({
         borderColor: 'rgba(255,255,255,0.1)',
     },
     langChipActive: { backgroundColor: 'rgba(250,45,72,0.15)', borderColor: ACCENT },
-    langChipText: { fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.45)', fontSize: 13.5 },
-    langChipTextActive: { fontFamily: 'Inter-SemiBold', color: '#fff' },
+    langChipText: { fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.45)', fontSize: 13.5 },
+    langChipTextActive: { fontFamily: 'SFProDisplay-Semibold', color: '#fff' },
 
     paletteRow: { flexDirection: 'row', paddingHorizontal: 20, gap: 10 },
     paletteCard: {
@@ -886,23 +895,16 @@ const s = StyleSheet.create({
     },
     swatchRow: { flexDirection: 'row', gap: 5 },
     swatch: { width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: 'rgba(128,128,128,0.18)' },
-    paletteLabel: { fontFamily: 'Inter-SemiBold', fontSize: 13 },
+    paletteLabel: { fontFamily: 'SFProDisplay-Semibold', fontSize: 13 },
     preferenceCard: { marginHorizontal: 20, borderRadius: 16, borderWidth: 1, padding: 14 },
-    preferenceTitle: { fontFamily: 'Inter-SemiBold', fontSize: 14 },
-    preferenceDescription: { fontFamily: 'Inter-Regular', fontSize: 12, lineHeight: 17, marginTop: 3 },
+    preferenceTitle: { fontFamily: 'SFProDisplay-Semibold', fontSize: 14 },
+    preferenceDescription: { fontFamily: 'SFProDisplay-Regular', fontSize: 12, lineHeight: 17, marginTop: 3 },
     preferenceDivider: { height: StyleSheet.hairlineWidth, marginVertical: 16 },
     qualityOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     qualityOption: { minHeight: 40, minWidth: '47%', flexGrow: 1, borderRadius: 12, borderWidth: 1, paddingHorizontal: 10, alignItems: 'center', justifyContent: 'center' },
-    qualityOptionText: { fontFamily: 'Inter-SemiBold', fontSize: 12 },
+    qualityOptionText: { fontFamily: 'SFProDisplay-Semibold', fontSize: 12 },
 
-    resetBtn: {
-        flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-        marginHorizontal: 20, marginTop: 20, marginBottom: 40,
-        paddingVertical: 14, borderRadius: 14,
-        backgroundColor: 'rgba(255,77,77,0.1)',
-        borderWidth: 1, borderColor: 'rgba(255,77,77,0.25)',
-    },
-    resetBtnText: { fontFamily: 'Inter-SemiBold', color: '#ff4d4d', fontSize: 14 },
+    resetBtn: { marginHorizontal: 20, marginTop: 20, marginBottom: 40 },
 
     aboutCard: {
         flexDirection: 'row', alignItems: 'center',
@@ -910,7 +912,7 @@ const s = StyleSheet.create({
         backgroundColor: 'rgba(255,255,255,0.05)',
         borderRadius: 16, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
     },
-    aboutTitle: { fontFamily: 'Inter-Bold', color: '#fff', fontSize: 16 },
-    aboutSub: { fontFamily: 'Inter-Regular', color: 'rgba(255,255,255,0.4)', fontSize: 13, marginTop: 2 },
-    aboutVersion: { fontFamily: 'Inter-SemiBold', color: 'rgba(255,255,255,0.3)', fontSize: 12, alignSelf: 'flex-start' },
+    aboutTitle: { fontFamily: 'SFProDisplay-Bold', color: '#fff', fontSize: 16 },
+    aboutSub: { fontFamily: 'SFProDisplay-Regular', color: 'rgba(255,255,255,0.4)', fontSize: 13, marginTop: 2 },
+    aboutVersion: { fontFamily: 'SFProDisplay-Semibold', color: 'rgba(255,255,255,0.3)', fontSize: 12, alignSelf: 'flex-start' },
 });

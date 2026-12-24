@@ -4,10 +4,13 @@ import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -33,10 +36,39 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
     // in the foreground instead of waiting for the app to be opened again.
     private var keepAliveTaskId: Int? = null
 
+    // The player only keeps the phone awake while it is playing. Between songs
+    // nothing did, so with the screen off the phone could sleep before the next
+    // song had loaded. These cover the whole time music is wanted.
+    private val cpuLock by lazy {
+        (reactApplicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Groovix:Playback").apply { setReferenceCounted(false) }
+    }
+    @Suppress("DEPRECATION")
+    private val wifiLock by lazy {
+        (reactApplicationContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Groovix:Playback").apply { setReferenceCounted(false) }
+    }
+
+    private fun holdAwake(on: Boolean) {
+        try {
+            if (on) { cpuLock.acquire(); wifiLock.acquire() }
+            else {
+                if (cpuLock.isHeld) cpuLock.release()
+                if (wifiLock.isHeld) wifiLock.release()
+            }
+        } catch (_: Exception) { }
+    }
+
+    override fun invalidate() {
+        holdAwake(false)
+        super.invalidate()
+    }
+
     @ReactMethod
     fun startKeepAlive() {
         val context = reactApplicationContext
         context.runOnUiQueueThread {
+            holdAwake(true)
             if (keepAliveTaskId != null) return@runOnUiQueueThread
             try {
                 keepAliveTaskId = com.facebook.react.jstasks.HeadlessJsTaskContext.getInstance(context)
@@ -49,6 +81,7 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
     fun stopKeepAlive() {
         val context = reactApplicationContext
         context.runOnUiQueueThread {
+            holdAwake(false)
             val id = keepAliveTaskId ?: return@runOnUiQueueThread
             keepAliveTaskId = null
             try {

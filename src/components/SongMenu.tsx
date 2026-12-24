@@ -11,7 +11,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import { API } from '../api';
 import type { Album, Track } from '../types';
-import { usePlayer } from '../context/PlayerContext';
+import { usePlayerSummary } from '../context/PlayerContext';
 import { getListeningProfile, toggleLikedTrack } from '../store/listeningProfile';
 import { getPrefs } from '../store/preferences';
 import { downloadTrackForOffline } from '../services/downloads';
@@ -39,8 +39,19 @@ export function SongMenuProvider({ children }: { children: React.ReactNode }) {
     const lift = useRef(new Animated.Value(0)).current;
     // The opening screen's navigator, so Open album/artist stay in its stack.
     const navRef = useRef<any>(null);
-    const navigation = { navigate: (name: string, params?: object) => navRef.current?.navigate(name, params) };
-    const { playTrack, playPlaylist, addToQueue, playNextInQueue } = usePlayer();
+    // The player, Jam and Profile sit outside the tabs that hold album pages:
+    // from there, open the page inside Home.
+    const navigation = {
+        navigate: (name: string, params?: object) => {
+            const nav = navRef.current;
+            const names: string[] = nav?.getState?.()?.routeNames ?? [];
+            if (names.includes(name)) { nav.navigate(name, params); return; }
+            const nested = { screen: name, params, initial: false };
+            if (names.includes('ListenNow')) nav.navigate('ListenNow', nested);
+            else nav?.navigate('MainTabs', { screen: 'ListenNow', params: nested });
+        },
+    };
+    const { playTrack, playPlaylist, addToQueue, playNextInQueue } = usePlayerSummary();
     const { width } = useWindowDimensions();
 
     const open = useCallback((next: MenuTarget, nav?: any) => {
@@ -69,7 +80,7 @@ export function SongMenuProvider({ children }: { children: React.ReactNode }) {
         { label: 'Play', icon: glyph('play'), onPress: run(() => playTrack(target.track)) },
         { label: 'Play next', icon: mglyph('playlist-play'), onPress: run(() => playNextInQueue(target.track)) },
         { label: 'Add to queue', icon: mglyph('playlist-music'), onPress: run(() => addToQueue(target.track)) },
-        { label: liked ? 'Remove from liked songs' : 'Add to liked songs', icon: glyph(liked ? 'star' : 'star-outline'), onPress: run(async () => { setLiked(await toggleLikedTrack(target.track)); }) },
+        { label: liked ? 'Remove from liked songs' : 'Add to liked songs', icon: glyph(liked ? 'heart' : 'heart-outline'), onPress: run(async () => { setLiked(await toggleLikedTrack(target.track)); }) },
         {
             label: 'Download', icon: glyph('download-outline'), onPress: run(async () => {
                 setStatus('Downloading…');

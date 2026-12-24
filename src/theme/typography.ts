@@ -1,11 +1,11 @@
 // Inter font weight map for use throughout the app
 export const font = {
-    black:     { fontFamily: 'Inter-Black' },       // 900 — splash, hero numbers
-    extraBold: { fontFamily: 'Inter-ExtraBold' },   // 800 — large display headings
-    bold:      { fontFamily: 'Inter-Bold' },         // 700 — section titles, track names
-    semiBold:  { fontFamily: 'Inter-SemiBold' },     // 600 — artist names, tab labels
-    medium:    { fontFamily: 'Inter-Medium' },        // 500 — body, button labels
-    regular:   { fontFamily: 'Inter-Regular' },      // 400 — descriptions, meta
+    black:     { fontFamily: 'SFProDisplay-Heavy' },       // 900 — splash, hero numbers
+    extraBold: { fontFamily: 'SFProDisplay-Heavy' },   // 800 — large display headings
+    bold:      { fontFamily: 'SFProDisplay-Bold' },         // 700 — section titles, track names
+    semiBold:  { fontFamily: 'SFProDisplay-Semibold' },     // 600 — artist names, tab labels
+    medium:    { fontFamily: 'SFProDisplay-Medium' },        // 500 — body, button labels
+    regular:   { fontFamily: 'SFProDisplay-Regular' },      // 400 — descriptions, meta
 } as const;
 
 // Pre-composed text styles

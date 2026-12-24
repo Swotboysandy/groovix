@@ -12,7 +12,7 @@ export type QueueSong = { id: string; title: string; artist: string };
 
 const NOISE = /\((?:official|lyric|lyrics|lyrical|audio|video|visuali[sz]er|full song|hd|4k)[^)]*\)|\(from[^)]*\)|\[[^\]]*\]|\b(?:official (?:video|audio|music video)|lyrical video|full video|4k video)\b/gi;
 const TOPIC = /\s*-\s*topic\b/gi;
-const PUNCTUATION = /[^\p{L}\p{N}]+/gu;
+const PUNCTUATION = /[^\p{L}\p{M}\p{N}]+/gu;
 const SPACES = /\s+/g;
 
 /** `Kesariya (From "Brahmastra") | Official Video` and `Kesariya` are one recording. */

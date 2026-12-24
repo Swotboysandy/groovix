@@ -57,6 +57,7 @@ function storage() {
     return {
         async getItem(key) { await delay(1); return values.get(key) || null; },
         async setItem(key, value) { await delay(1); values.set(key, value); },
+        async removeItem(key) { values.delete(key); },
     };
 }
 
@@ -84,14 +85,16 @@ function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => 
         useEffect: () => {},
     };
     const api = { getCoverUrl: () => 'https://image.example/cover.jpg', getTrackStreamData: async () => ({ url: 'https://stream.example/song.mp3', isDash: false }), getFreeFallbackStream: async () => null, ...apiOverrides };
-    const { PlayerProvider } = loader({
-        react, 'react-native': { StyleSheet: { create: styles => styles } }, 'react-native-video': 'Video',
+    const load = loader({
+        react, 'react-native': { StyleSheet: { create: styles => styles }, NativeModules: {}, DeviceEventEmitter: { emit: () => {} } }, 'react-native-video': 'Video',
         'react-native-fs': { CachesDirectoryPath: '/cache', exists: async () => false, ...fsOverrides },
         '../api': { API: api },
         '../store/preferences': { getPrefs: async () => null, savePrefs: async () => {}, ARTIST_LIST: [] },
         '../store/listeningProfile': { recordPlayedTrack: async () => {}, getListeningProfile: async () => ({ artistPlays: {}, trackPlays: {}, likedTrackIds: [] }), topArtists: () => [] },
         '../services/recommendations': { getRadioRecommendations: radio },
-    })('src/context/PlayerContext.tsx');
+    });
+    const { PlayerProvider } = load('src/context/PlayerContext.tsx');
+    const { playbackClock } = load('src/services/playbackClock.ts');
     return {
         render() {
             cursor = 0;
@@ -100,6 +103,7 @@ function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => 
             return { player: inner.props.value, video: inner.props.children.find(child => child?.type === 'Video') };
         },
         writes: () => writes,
+        time: () => playbackClock.get(),
     };
 }
 
@@ -240,6 +244,7 @@ test('TIDAL imports read once; deceptive and non-HTTPS playlist hosts are reject
     assert.equal(result.tracks[0].resolved.id, 1);
     await assert.rejects(importPlaylistLink('https://open.spotify.com.evil.test/playlist/123'));
     await assert.rejects(importPlaylistLink('http://open.spotify.com/playlist/123'));
+    await assert.rejects(importPlaylistLink('https://notdeezer.com/playlist/123'));
 });
 
 test('concurrent searches share requests; sparse failures do not poison search cache', async () => {
@@ -560,8 +565,9 @@ function searchScreenHarness(searchMusic) {
         '../services/haptics': { haptic: noOp },
         '../components/GlassHeader': { ProfileCircle: 'ProfileCircle' },
         '../components/SongMenu': { useSongMenu: () => noOp },
-        '../services/search': { searchWithPlaybackFallback: async (...args) => ({ ...await searchMusic(...args), provider: 'youtube' }) },
-        '../services/ytmusic': { searchMusic, searchSuggestions: async () => [], youtubeBrowseParams: item => ({ ytAlbumId: item.ytBrowseId }) },
+        '../services/search': { searchYouTube: searchMusic, searchWithPlaybackFallback: async (...args) => ({ ...await searchMusic(...args), provider: 'youtube' }) },
+        '../services/ytmusic': { searchMusic, searchSuggestions: async () => [], youtubeBrowseParams: item => ({ ytAlbumId: item.ytBrowseId }), trackIds: item => [item.id] },
+        '../components/Button': 'Button',
         '../api': { API: { getCoverUrl: value => value } },
         '../store/searchHistory': {}, '../store/listeningProfile': {}, '../store/preferences': {},
         '../context/PlayerContext': { usePlayerSummary: () => ({ playTrack: noOp, addToQueue: noOp }) },
@@ -640,6 +646,47 @@ test('successful BitChord results retain their ranking without querying the play
     assert.equal(page.provider, 'youtube');
     assert.deepEqual(Array.from(page.tracks, item => item.id), [2, 1]);
     assert.equal(catalogCalls, 0);
+});
+
+test('search leads with the official video answer, using its audio release when one exists', async () => {
+    const song = (id, title, artist, ytVideoId) => ({ ...track(id, title), artist: { id, name: artist }, ytVideoId });
+    const topVideo = song(90, 'Firework (Official Music Video)', 'Katy Perry', 'video');
+    const release = song(91, 'Firework', 'Katy Perry', 'audio');
+    const load = songsPage => loader({
+        './ytmusic': { searchMusic: async (_query, category) => category === 'songs'
+            ? { ...emptySearch(), tracks: songsPage }
+            : { ...emptySearch(), tracks: [song(1, 'Something else', 'Another', 'a')], topVideo } },
+        '../api': { API: {} },
+    })('src/services/search.ts').searchYouTube('a line of the lyrics');
+    assert.deepEqual(Array.from((await load([release])).tracks, item => item.ytVideoId), ['audio', 'a']);
+    // Without a release, the video itself still answers the search.
+    assert.deepEqual(Array.from((await load([])).tracks, item => item.ytVideoId), ['video', 'a']);
+});
+
+test('search puts slowed and karaoke edits below originals unless they were asked for', async () => {
+    let calls = 0;
+    const { searchYouTube } = loader({
+        './ytmusic': { searchMusic: async () => { calls++; return { ...emptySearch(), tracks: [track(1, 'Husn (Slowed + Reverb)'), track(2, 'Husn'), track(3, 'Husn Karaoke'), track(4, 'Husn II')] }; } },
+        '../api': { API: {} },
+    })('src/services/search.ts');
+    assert.deepEqual(Array.from((await searchYouTube('husn')).tracks, item => item.id), [2, 4, 1, 3]);
+    assert.deepEqual(Array.from((await searchYouTube('husn slowed')).tracks, item => item.id), [1, 2, 3, 4]);
+    // The same words again are answered from memory.
+    await searchYouTube(' Husn ');
+    assert.equal(calls, 2);
+});
+
+test('an official video in the top card is kept apart from the song rows', () => {
+    const { parseMusicSearch } = loader({ '../api': { API: {} } })('src/services/ytmusic.ts');
+    const card = type => ({ contents: { tabbedSearchResultsRenderer: { tabs: [{ tabRenderer: { content: { sectionListRenderer: { contents: [{ musicCardShelfRenderer: {
+        title: { runs: [{ text: 'Pasoori', navigationEndpoint: { watchEndpoint: { videoId: 'vid', watchEndpointMusicSupportedConfigs: { watchEndpointMusicConfig: { musicVideoType: type } } } } }] },
+        subtitle: { runs: [{ text: 'Video' }, { text: ' • ' }, { text: 'Ali Sethi', navigationEndpoint: { browseEndpoint: { browseId: 'UC1' } } }, { text: ' • ' }, { text: '1B views' }] },
+    } }] } } } }] } } });
+    const official = parseMusicSearch(card('MUSIC_VIDEO_TYPE_OMV'));
+    assert.equal(official.topVideo.title, 'Pasoori');
+    assert.equal(official.topVideo.artist.name, 'Ali Sethi');
+    assert.equal(official.tracks.length, 0);
+    assert.equal(parseMusicSearch(card('MUSIC_VIDEO_TYPE_UGC')).topVideo, undefined);
 });
 
 test('playback catalog searches all types on a YouTube outage and preserves real playback identities', async () => {
@@ -754,4 +801,167 @@ test('import accepts one-letter transliteration differences only with artist, ve
     }, { fetch: async () => new Response(JSON.stringify({ title: 'Import', list_count: 5, list: source.map(title => ({ title, more_info: { duration: 292, artistMap: { primary_artists: [{ name: 'Singer' }] } } })) })) })('src/services/playlistImport.ts');
     const result = await importPlaylistLink('https://www.jiosaavn.com/featured/x/token');
     assert.deepEqual(Array.from(result.tracks, t => t.resolved?.id), [-1, -2, undefined, undefined, undefined]);
+});
+
+test('Qobuz lookup rejection still matches the YouTube song against the catalogue', async () => {
+    const expected = track(42, 'Song', 'Singer');
+    const yt = loader({ '../api': { API: {
+        resolveQobuz: async () => { throw new Error('offline'); },
+        search: async () => [expected],
+    } } })('src/services/ytmusic.ts');
+    const found = await yt.resolveYouTubeTrack(yt.youtubeTrack({ videoId: 'video', title: 'Song', artist: 'Singer', durationSec: 240 }));
+    assert.equal(found.id, 42);
+    assert.equal(found.ytVideoId, 'video');
+});
+
+test('shuffle from the last playlist track still queues every other entry', async () => {
+    const h = playerHarness();
+    h.render().player.toggleShuffle();
+    h.render().player.playPlaylist([track(1), track(2), track(3)], 2);
+    await delay(0);
+    const { player } = h.render();
+    assert.equal(player.currentTrack.id, 3);
+    assert.deepEqual(Array.from(player.queue, t => t.id).sort(), [1, 2]);
+});
+
+test('radio identity preserves Indic vowel marks and loose matching requires a word boundary', () => {
+    const queue = loader()('src/services/queueBuilder.ts');
+    assert.notEqual(queue.normalisedTitle('\u0915'), queue.normalisedTitle('\u0915\u093f'));
+    assert.equal(queue.isSameRecording({ id: 'a', title: '\u0915', artist: 'Singer' }, { id: 'b', title: '\u0915\u093f', artist: 'Singer' }), false);
+    const { looseSameRecording } = loader()('src/services/musicMatching.ts');
+    assert.equal(looseSameRecording({ title: 'Song', artist: 'Singer' }, track(1, 'Songbird', 'Singer')), false);
+    assert.equal(looseSameRecording({ title: 'Song', artist: 'Singer', duration: 240 }, track(1, 'Song Official Audio', 'Singer')), true);
+});
+
+test('a missing recording is retried when the catalogue becomes available', async () => {
+    let online = false;
+    const yt = loader({ '../api': { API: { search: async () => online ? [track(42, 'Song', 'Singer')] : [] } } })('src/services/ytmusic.ts');
+    const song = { videoId: 'retry-video', title: 'Song', artist: 'Singer', durationSec: 240 };
+    assert.equal(await yt.matchTrack(song), null);
+    online = true;
+    assert.equal((await yt.matchTrack(song)).id, 42);
+});
+
+test('pausing during a YouTube recording lookup survives its completion', async () => {
+    let resolve;
+    const h = playerHarness({ resolveQobuz: () => new Promise(done => { resolve = done; }) });
+    h.render().player.playTrack({ ...track(-42, 'Song', 'Singer'), ytVideoId: 'pause-video' });
+    h.render().player.togglePlayPause();
+    resolve({ ...track(42, 'Song', 'Singer'), source: 'qobuz' });
+    await delay(0);
+    const { player } = h.render();
+    assert.equal(player.currentTrack.id, 42);
+    assert.equal(player.isPlaying, false);
+});
+
+test('Play after a finished station reloads the song from the beginning', async () => {
+    const h = playerHarness({}, {}, async () => { throw new Error('radio offline'); });
+    h.render().player.playTrack(track(1));
+    await delay(0);
+    h.render().video.props.onLoad({ duration: 240 });
+    h.render().video.props.onProgress({ currentTime: 240 });
+    const oldUrl = h.render().video.props.source.uri;
+    await h.render().video.props.onEnd();
+    await delay(0);
+    assert.equal(h.render().player.isPlaying, false);
+    h.render().player.togglePlayPause();
+    await delay(0);
+    assert.equal(h.time(), 0);
+    assert.equal(h.render().player.isPlaying, true);
+    assert.notEqual(h.render().video.props.source.uri, oldUrl);
+});
+
+test('unmatched YouTube fallback keeps the requested late-join position', async () => {
+    const h = playerHarness({
+        resolveQobuz: async () => null, search: async () => [],
+        getFreeFallbackStream: async () => ({ url: 'https://audio.example/song.mp3', isDash: false }),
+    });
+    h.render().player.playTrack(track(1));
+    await delay(0);
+    h.render().video.props.onProgress({ currentTime: 90 });
+    h.render().player.playTrack({ ...track(-42), ytVideoId: 'fallback-video' }, 25);
+    await delay(0);
+    h.render().video.props.onLoad({ duration: 240 });
+    assert.equal(h.time(), 25);
+});
+
+for (const inline of [false, true]) test(`offline DASH packages ${inline ? 'inline' : 'remote'} manifests without remote BaseURL dependencies`, async () => {
+    const files = new Map(); const urls = [];
+    const manifest = '<MPD mediaPresentationDuration="PT240S"><BaseURL>https://cdn.example/audio/</BaseURL><Period><AdaptationSet><Representation><SegmentTemplate initialization="init.m4s" media="chunk-$Number$.m4s" startNumber="1"><SegmentTimeline><S d="80" r="2"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>';
+    const fsMock = {
+        DocumentDirectoryPath: '/docs', DownloadDirectoryPath: '/downloads',
+        exists: async p => files.has(p), mkdir: async () => {},
+        unlink: async p => files.delete(p), writeFile: async (p, data) => files.set(p, data),
+        moveFile: async (from, to) => { files.set(to, files.get(from)); files.delete(from); },
+        downloadFile: ({ fromUrl, toFile }) => {
+            urls.push(fromUrl); files.set(toFile, 'audio');
+            return { promise: Promise.resolve({ statusCode: 200, bytesWritten: 10 }) };
+        },
+    };
+    const { downloadTrackForOffline } = loader({
+        'react-native-fs': fsMock,
+        '../api': { API: { getTrackStreamData: async () => inline ? { url: '', isDash: true, dashXml: manifest } : { url: 'https://cdn.example/track.mpd?token=1', isDash: false } }, getDashManifestDuration: () => 240 },
+    }, { fetch: async () => new Response(manifest) })('src/services/downloads.ts');
+    const result = await downloadTrackForOffline(track(1), 'LOSSLESS');
+    assert.ok(result.path.endsWith('.mpd'));
+    assert.equal(urls.length, 4);
+    assert.ok(urls.every(url => url.startsWith('https://cdn.example/audio/')));
+    const local = files.get(result.path);
+    assert.ok(!local.includes('<BaseURL>'));
+    assert.ok(local.includes('.dash/segment-$Number$.m4s'));
+});
+
+test('leaving JAM while its initial poll is pending cannot restore queue or restart timers', async () => {
+    const slots = []; let cursor = 0; let finishPoll; let timers = 0;
+    const pending = new Promise(resolve => { finishPoll = resolve; });
+    const noOp = () => {};
+    const react = {
+        createContext: () => ({ Provider: 'Provider' }),
+        createElement: (type, props) => ({ type, props }),
+        useState: initial => {
+            const i = cursor++;
+            if (!(i in slots)) slots[i] = initial;
+            return [slots[i], value => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; }];
+        },
+        useRef: initial => { const i = cursor++; return slots[i] ||= { current: initial }; },
+        useCallback: fn => fn, useMemo: fn => fn(), useEffect: noOp,
+    };
+    const writes = [];
+    const { JamProvider } = loader({
+        react, 'react-native': {},
+        './PlayerContext': { usePlayer: () => ({ setOnTrackEnd: noOp }) },
+        '../services/playbackClock': { playbackClock: { get: () => 0, subscribe: () => noOp } },
+        '../config/supabase': { supabase: { from: () => ({
+            upsert: async row => { writes.push(row); return {}; },
+            select: () => ({ eq: () => ({
+                limit: async () => ({ data: [{ data: { isHost: true } }] }),
+                then: (resolve, reject) => pending.then(resolve, reject),
+            }) }),
+            delete: () => ({ eq: () => ({ eq: () => Promise.resolve({}) }) }),
+        }) } },
+    }, { setInterval: () => ++timers, clearInterval: noOp })('src/context/JamContext.tsx');
+    const render = () => { cursor = 0; return JamProvider({ children: null }).props.value; };
+    const entering = render().joinRoom('ROOM', 'Guest');
+    await delay(10);
+    assert.equal(writes.length, 1);
+    render().addToQueue({ ...track(7), localPath: '/another-device/song.flac' });
+    assert.equal(writes.at(-1).data.adds[0].track.localPath, undefined);
+    render().leaveRoom();
+    finishPoll({ data: [{ client_id: 'host', data: { name: 'Host', isHost: true, adds: [{ id: 'late', track: track(1), ts: 1 }] } }] });
+    await entering;
+    assert.equal(render().room, null);
+    assert.equal(render().sortedQueue.length, 0);
+    assert.equal(render().isConnected, false);
+    assert.equal(timers, 0);
+});
+
+test('song progress never re-renders the player state', async () => {
+    const h = playerHarness();
+    h.render().player.playTrack(track(1));
+    await delay(0);
+    h.render().video.props.onLoad({ duration: 240 });
+    const before = h.writes();
+    for (let second = 1; second <= 20; second += 1) h.render().video.props.onProgress({ currentTime: second / 4 });
+    assert.equal(h.writes(), before);
+    assert.equal(h.time(), 5);
 });

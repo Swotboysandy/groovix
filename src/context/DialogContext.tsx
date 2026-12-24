@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Modal, StyleSheet, Text, View } from 'react-native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import Animated, {
     Easing,
@@ -10,6 +10,7 @@ import Animated, {
     withTiming,
 } from 'react-native-reanimated';
 import { useTheme } from './ThemeContext';
+import Button from '../components/Button';
 
 export type DialogAction = {
     text: string;
@@ -78,26 +79,13 @@ export function DialogProvider({ children }: { children: React.ReactNode }) {
                                     const primary = action.tone === 'primary' || (actions.length === 1 && action.tone !== 'destructive');
                                     const destructive = action.tone === 'destructive';
                                     return (
-                                        <TouchableOpacity
+                                        <Button
                                             key={`${action.text}-${index}`}
-                                            style={[
-                                                styles.action,
-                                                { borderColor: colors.border, backgroundColor: colors.surfaceHover },
-                                                primary && { backgroundColor: colors.primary },
-                                                destructive && styles.destructiveAction,
-                                            ]}
+                                            label={action.text}
+                                            variant={destructive ? 'danger' : primary ? 'primary' : 'secondary'}
                                             onPress={() => dismiss(action)}
-                                            activeOpacity={0.78}
-                                            accessibilityRole="button"
-                                            accessibilityLabel={action.text}
-                                        >
-                                            <Text style={[
-                                                styles.actionText,
-                                                { color: colors.text },
-                                                primary && { color: colors.background },
-                                                destructive && styles.destructiveText,
-                                            ]}>{action.text}</Text>
-                                        </TouchableOpacity>
+                                            style={styles.action}
+                                        />
                                     );
                                 })}
                             </View>
@@ -114,11 +102,8 @@ const styles = StyleSheet.create({
     backdrop: { backgroundColor: 'rgba(0,0,0,0.62)' },
     card: { width: '100%', maxWidth: 420, borderRadius: 24, borderWidth: StyleSheet.hairlineWidth, padding: 22 },
     icon: { width: 48, height: 48, borderRadius: 16, alignItems: 'center', justifyContent: 'center', marginBottom: 17 },
-    title: { fontFamily: 'Inter-Bold', fontSize: 20, lineHeight: 26 },
-    message: { fontFamily: 'Inter-Regular', fontSize: 14, lineHeight: 20, marginTop: 7 },
+    title: { fontFamily: 'SFProDisplay-Bold', fontSize: 20, lineHeight: 26 },
+    message: { fontFamily: 'SFProDisplay-Regular', fontSize: 14, lineHeight: 20, marginTop: 7 },
     actions: { flexDirection: 'row', gap: 10, marginTop: 22 },
-    action: { flex: 1, minHeight: 48, borderRadius: 15, borderWidth: StyleSheet.hairlineWidth, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 14 },
-    actionText: { fontFamily: 'Inter-SemiBold', fontSize: 14 },
-    destructiveAction: { backgroundColor: 'rgba(250,45,72,0.12)', borderColor: 'rgba(250,45,72,0.28)' },
-    destructiveText: { color: '#FA2D48' },
+    action: { flex: 1, paddingHorizontal: 12 },
 });

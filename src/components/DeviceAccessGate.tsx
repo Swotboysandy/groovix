@@ -50,7 +50,7 @@ export default function DeviceAccessGate({ children }: PropsWithChildren) {
                             ? 'Sign in with Google to get access right away, or ask the Groovix administrator to approve the ID below.'
                             : state.message}
                 </Text>
-                {checking ? <ActivityIndicator style={styles.loader} color="#F0445E" /> : null}
+                {checking ? <ActivityIndicator style={styles.loader} color="#E5203F" /> : null}
                 {!checking && state.deviceId ? (
                     <View style={styles.idBox}>
                         <Text style={styles.idLabel}>DEVICE ID</Text>
@@ -98,21 +98,21 @@ export default function DeviceAccessGate({ children }: PropsWithChildren) {
 const styles = StyleSheet.create({
     screen: { flex: 1, backgroundColor: '#09090B', alignItems: 'center', justifyContent: 'center', padding: 24 },
     card: { width: '100%', maxWidth: 440, alignItems: 'center' },
-    logo: { width: 58, height: 58, borderRadius: 19, backgroundColor: '#F0445E', alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
-    brand: { color: '#FFFFFF', fontFamily: 'Inter-Bold', fontSize: 28, letterSpacing: -0.7 },
-    title: { color: '#FFFFFF', fontFamily: 'Inter-SemiBold', fontSize: 20, marginTop: 30 },
-    body: { color: '#A6A6AD', fontFamily: 'Inter-Regular', fontSize: 15, lineHeight: 22, textAlign: 'center', marginTop: 10, maxWidth: 360 },
+    logo: { width: 58, height: 58, borderRadius: 19, backgroundColor: '#E5203F', alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
+    brand: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Bold', fontSize: 28, letterSpacing: -0.7 },
+    title: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Semibold', fontSize: 20, marginTop: 30 },
+    body: { color: '#A6A6AD', fontFamily: 'SFProDisplay-Regular', fontSize: 15, lineHeight: 22, textAlign: 'center', marginTop: 10, maxWidth: 360 },
     loader: { marginTop: 28 },
     idBox: { width: '100%', backgroundColor: '#151518', borderColor: '#27272C', borderWidth: 1, borderRadius: 16, padding: 16, marginTop: 26 },
-    idLabel: { color: '#777780', fontFamily: 'Inter-SemiBold', fontSize: 11, letterSpacing: 1.2, marginBottom: 8 },
-    idText: { color: '#FFFFFF', fontFamily: 'Inter-Medium', fontSize: 13, lineHeight: 19 },
+    idLabel: { color: '#777780', fontFamily: 'SFProDisplay-Semibold', fontSize: 11, letterSpacing: 1.2, marginBottom: 8 },
+    idText: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Medium', fontSize: 13, lineHeight: 19 },
     actions: { width: '100%', flexDirection: 'row', gap: 10, marginTop: 14 },
-    primaryButton: { flex: 1, minHeight: 50, borderRadius: 15, backgroundColor: '#F0445E', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
-    secondaryButton: { flex: 1, minHeight: 50, borderRadius: 15, backgroundColor: '#1B1B1F', borderWidth: 1, borderColor: '#303036', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
-    primaryText: { color: '#FFFFFF', fontFamily: 'Inter-SemiBold', fontSize: 14 },
-    secondaryText: { color: '#FFFFFF', fontFamily: 'Inter-SemiBold', fontSize: 14 },
-    googleButton: { width: '100%', minHeight: 52, borderRadius: 15, backgroundColor: '#FFFFFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 26 },
-    googleText: { color: '#09090B', fontFamily: 'Inter-SemiBold', fontSize: 15 },
-    signInError: { color: '#F0445E', fontFamily: 'Inter-Regular', fontSize: 13, marginTop: 10, textAlign: 'center' },
+    primaryButton: { flex: 1, minHeight: 52, borderRadius: 999, backgroundColor: '#E5203F', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+    secondaryButton: { flex: 1, minHeight: 52, borderRadius: 999, backgroundColor: '#242427', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+    primaryText: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Semibold', fontSize: 14 },
+    secondaryText: { color: '#FFFFFF', fontFamily: 'SFProDisplay-Semibold', fontSize: 14 },
+    googleButton: { width: '100%', minHeight: 52, borderRadius: 999, backgroundColor: '#FFFFFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 26 },
+    googleText: { color: '#09090B', fontFamily: 'SFProDisplay-Semibold', fontSize: 15 },
+    signInError: { color: '#E5203F', fontFamily: 'SFProDisplay-Regular', fontSize: 13, marginTop: 10, textAlign: 'center' },
     pressed: { opacity: 0.72 },
 });
