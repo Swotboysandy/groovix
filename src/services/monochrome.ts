@@ -19,6 +19,9 @@ export const MONOCHROME_ORIGIN = 'https://monochrome.st';
 /** Read out of the site's own bundle; Turnstile checks it against the origin. */
 export const MONOCHROME_SITEKEY = '0x4AAAAAAGmew3RJQYpSCpQZ';
 const SESSION_KEY = 'monochrome.session';
+/** Settings asks for a session; MonochromeSession answers with the result. */
+export const MONOCHROME_CONNECT_EVENT = 'GroovixMonochromeConnect';
+export const MONOCHROME_RESULT_EVENT = 'GroovixMonochromeResult';
 
 const SEARCH_TIMEOUT_MS = 3000;
 const RESOLVE_TIMEOUT_MS = 4000;

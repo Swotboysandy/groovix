@@ -1,8 +1,9 @@
 // SettingsSheet: a large heading, a search field that
 // filters rows, and inset grouped cards of rows with uppercase headers.
 import { haptic } from '../services/haptics';
+import { MONOCHROME_CONNECT_EVENT, MONOCHROME_RESULT_EVENT, loadSession } from '../services/monochrome';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Image, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { DeviceEventEmitter, Image, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
@@ -124,6 +125,22 @@ export default function SettingsScreen({ navigation }: any) {
     const [lbToken, setLbToken] = useState('');
     const [lbUser, setLbUser] = useState<string | null>(null);
     const [lbBusy, setLbBusy] = useState(false);
+    const [monoExpires, setMonoExpires] = useState<number | null>(null);
+    const [monoBusy, setMonoBusy] = useState(false);
+    // Monochrome's session: shown here, and renewed from here when it asks for
+    // a tap. The quiet renewal that needs no tap happens on its own.
+    useEffect(() => {
+        void loadSession().then(held => {
+            if (held && held.expires * 1000 > Date.now()) setMonoExpires(held.expires);
+        });
+        const sub = DeviceEventEmitter.addListener(MONOCHROME_RESULT_EVENT,
+            (result: { ok?: boolean; expires?: number }) => {
+                setMonoBusy(false);
+                if (result?.ok && result.expires) setMonoExpires(result.expires);
+            });
+        return () => sub.remove();
+    }, []);
+
     useEffect(() => {
         if (!app.listenBrainzToken) { setLbUser(null); return; }
         validateListenBrainzToken(app.listenBrainzToken).then(setLbUser);
@@ -290,6 +307,20 @@ export default function SettingsScreen({ navigation }: any) {
             header: 'Audio quality',
             rows: [
                 { key: 'sources', terms: 'sources audio tidal jiosaavn audius order', node: <SettingsRow icon="git-network-outline" title="Sources" subtitle="Where audio comes from and the order used" onPress={() => setSheet('sources')} c={c} /> },
+                { key: 'monochrome', terms: 'monochrome flac lossless source connect session', node: <SettingsRow
+                    icon="disc-outline"
+                    title="Monochrome"
+                    subtitle={monoBusy ? 'Connecting…'
+                        : monoExpires ? `Connected until ${new Date(monoExpires * 1000).toLocaleString()}`
+                            : 'Lossless FLAC for some songs. Connecting asks you to pass a check.'}
+                    badge={monoExpires && !monoBusy ? 'On' : undefined}
+                    onPress={monoBusy ? undefined : () => {
+                        haptic('select');
+                        setMonoBusy(true);
+                        DeviceEventEmitter.emit(MONOCHROME_CONNECT_EVENT);
+                    }}
+                    c={c}
+                /> },
                 { key: 'wifi', terms: 'streaming quality audio lossless hi-res flac wifi', node: <SettingsRow icon="wifi" title="On Wi-Fi" badge={onWifi ? 'In use' : undefined} value={qualityLabel(app.qualityWifi)} onPress={() => setSheet('wifi')} c={c} /> },
                 { key: 'mobile', terms: 'streaming quality audio lossless mobile data cellular', node: <SettingsRow icon="cellular" title="On mobile data" badge={onWifi ? undefined : 'In use'} value={qualityLabel(app.qualityMobile)} onPress={() => setSheet('mobile')} c={c} /> },
             ],
