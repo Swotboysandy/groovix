@@ -965,3 +965,74 @@ test('song progress never re-renders the player state', async () => {
     assert.equal(h.writes(), before);
     assert.equal(h.time(), 5);
 });
+
+// --- Monochrome ------------------------------------------------------------
+
+/** A loader whose storage already holds a Monochrome session, plus a URL log. */
+function monochrome(answers) {
+    const calls = [];
+    const store = storage();
+    store.setItem('monochrome.session', JSON.stringify({
+        session: 'test-session', expires: Math.floor(Date.now() / 1000) + 3600,
+    }));
+    const mod = loader({ '@react-native-async-storage/async-storage': store }, {
+        fetch: async url => {
+            calls.push(url);
+            const body = answers(url);
+            if (body === undefined) return new Response('', { status: 404 });
+            return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        },
+    })('src/services/monochrome.ts');
+    return { mod, calls };
+}
+
+const monoHit = title => ({
+    tracks: [{ trackId: 'x:abc', title, artistNames: ['Arijit Singh'], albumTitle: 'Album', duration: 240000, playable: true }],
+});
+
+test('Monochrome gives a FLAC stream for a matching song', async () => {
+    const { mod, calls } = monochrome(url => url.includes('/catalog/search')
+        ? monoHit('Song 7')
+        : { url: 'https://sirius.monochrome.st/a/token', rid: 'r1', quality: 'lossless', source: 'abc' });
+    const data = await mod.monochromeStream(track(7, 'Song 7'));
+    assert.equal(data.url, 'https://sirius.monochrome.st/a/token');
+    assert.equal(data.format.codec, 'FLAC');
+    assert.equal(data.resolvedQuality, 'LOSSLESS');
+    assert.ok(calls.some(url => url.includes('q=lossless') && url.includes('s=test-session')));
+});
+
+test('Monochrome refuses anything that is not lossless, so the source is always FLAC', async () => {
+    const { mod } = monochrome(url => url.includes('/catalog/search')
+        ? monoHit('Song 7')
+        : { url: 'https://sirius.monochrome.st/a/token', rid: 'r1', quality: 'low', source: 'abc' });
+    assert.equal(await mod.monochromeStream(track(7, 'Song 7')), null);
+});
+
+test('Monochrome will not play a same-titled song by another artist', async () => {
+    const { mod, calls } = monochrome(url => url.includes('/catalog/search')
+        ? { tracks: [{ trackId: 'x:other', title: 'Song 7', artistNames: ['Someone Else'], duration: 240000, playable: true }] }
+        : { url: 'https://sirius.monochrome.st/a/token', quality: 'lossless' });
+    assert.equal(await mod.monochromeStream(track(7, 'Song 7')), null);
+    assert.ok(!calls.some(url => url.includes('/v2/play/')));
+});
+
+test('Monochrome asks for nothing at all until a session exists', async () => {
+    const calls = [];
+    const mod = loader({ '@react-native-async-storage/async-storage': storage() }, {
+        fetch: async url => { calls.push(url); return new Response('{}', { status: 200 }); },
+    })('src/services/monochrome.ts');
+    assert.equal(await mod.monochromeStream(track(7, 'Song 7')), null);
+    assert.deepEqual(calls, []);
+});
+
+test('a dead Monochrome link is reported back and replaced', async () => {
+    let served = 0;
+    const { mod, calls } = monochrome(url => url.includes('/catalog/search')
+        ? monoHit('Song 7')
+        : { url: `https://sirius.monochrome.st/a/t${++served}`, rid: `r${served}`, quality: 'lossless' });
+    const song = track(7, 'Song 7');
+    await mod.monochromeStream(song);
+    const replacement = await mod.retryFailedStream(song);
+    assert.equal(replacement.url, 'https://sirius.monochrome.st/a/t2');
+    assert.ok(calls.some(url => url.includes('failed=r1')));
+});

@@ -31,6 +31,7 @@ import PlayerNotices from './src/components/PlayerNotices';
 import BrandIntro from './src/components/BrandIntro';
 import DeviceAccessGate from './src/components/DeviceAccessGate';
 import { AppPlayerProvider } from './src/context/PlayerContext';
+import MonochromeSession from './src/components/MonochromeSession';
 import { JamProvider, useJam } from './src/context/JamContext';
 import { getPrefs } from './src/store/preferences';
 import { AppResetContext } from './src/context/AppContext';
@@ -293,6 +294,7 @@ export default function App() {
                     <UpdatePrompt />
                     <GoogleSignInNudge />
                     <PlayerNotices />
+                    <MonochromeSession />
                   </DialogProvider>
                 </ThemeProvider>
               </JamProvider>

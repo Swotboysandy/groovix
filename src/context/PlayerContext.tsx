@@ -13,6 +13,7 @@ import { recordPlayedTrack } from '../store/listeningProfile';
 import { recordListening } from '../store/playHistory';
 import { getRadioRecommendations } from '../services/recommendations';
 import { appendRadioTracks } from '../services/musicMatching';
+import { monochromeStream, retryFailedStream } from '../services/monochrome';
 import { isYouTubeOnly, resolveYouTubeTrack, seedVideoId, trackIds } from '../services/ytmusic';
 
 function shuffled<T>(list: T[]): T[] {
@@ -362,7 +363,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const radioGenerationRef = useRef(0);
     const radioRequestRef = useRef<{ session: number; generation: number; promise: Promise<void> } | null>(null);
     const fallbackRequestRef = useRef<number | null>(null);
-    const fallbackStageRef = useRef<'youtube' | 'other' | null>(null);
+    const fallbackStageRef = useRef<'monochrome' | 'youtube' | 'other' | null>(null);
+    /** Track whose Monochrome stream just failed, so it is not offered again. */
+    const monochromeBlockedRef = useRef<number | null>(null);
 
     useEffect(() => {
         let active = true;
@@ -578,10 +581,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             const readyData = ready && ready.resolved.id === track.id && ready.resolved.ytVideoId === track.ytVideoId
                 && Date.now() - ready.at < PREFETCH_TTL_MS ? ready.data : null;
             if (readyData && prefetchRef.current === ready) prefetchRef.current = null;
-            const yt = skipYouTube ? null : readyData ?? await youTubeStream(track);
-            const data = yt ?? (await API.getFreeFallbackStream(track));
+            // Monochrome and YouTube are raced rather than tried in turn, so a
+            // song Monochrome does not carry costs no extra wait. Monochrome
+            // wins when it has one, because it answers with a direct FLAC.
+            const [mono, yt] = await Promise.all([
+                readyData || monochromeBlockedRef.current === track.id ? null : monochromeStream(track).catch(() => null),
+                skipYouTube ? null : readyData ?? youTubeStream(track),
+            ]);
+            const data = mono ?? yt ?? (await API.getFreeFallbackStream(track));
             if (requestId !== streamRequestIdRef.current) return;
-            fallbackStageRef.current = yt ? 'youtube' : 'other';
+            fallbackStageRef.current = mono ? 'monochrome' : yt ? 'youtube' : 'other';
             if (!data) throw new Error('No matching free fallback is available');
             const url = await resolveStream(data, track.id);
             if (requestId !== streamRequestIdRef.current) return;
@@ -1048,6 +1057,22 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // the spinner. Recover once, keep position, and stop cleanly if it fails.
         if (track && fallbackRequestRef.current !== streamRequestIdRef.current) {
             void fallbackToDefaultSource(track);
+            return;
+        }
+        // The Monochrome link died: ask it once for the replacement it offers,
+        // and if that fails too, leave this song to YouTube for the session.
+        if (track && fallbackStageRef.current === 'monochrome') {
+            fallbackStageRef.current = 'other';
+            void (async () => {
+                const replacement = await retryFailedStream(track).catch(() => null);
+                if (replacement) {
+                    fallbackStageRef.current = 'monochrome';
+                    setStreamUrl(freshUrl(replacement.url));
+                    return;
+                }
+                monochromeBlockedRef.current = track.id;
+                void fallbackToDefaultSource(track);
+            })();
             return;
         }
         // The YouTube stream itself failed (e.g. 403): JioSaavn is still left to try.
