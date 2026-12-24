@@ -8,6 +8,11 @@ import { mapConcurrent } from './asyncTools';
 import { matchTrack, type YtSong } from './ytmusic';
 
 const YOUTUBE_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+/**
+ * Google blocks new people from connecting YouTube ("This app is blocked") until
+ * it has verified Groovix. Turn on once it has.
+ */
+export const YOUTUBE_OPEN_TO_ALL = false;
 const YOUTUBE_CONNECTED_KEY = '@groovix_youtube_connected';
 const API = 'https://www.googleapis.com/youtube/v3';
 const MAX_PAGES = 4;

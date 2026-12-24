@@ -6,7 +6,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { API } from '../api';
-import type { Track } from '../types';
+import type { Album, Playlist, Track } from '../types';
+import { importedRelease, isPlaylist, releaseKey, useLikedReleases } from '../store/likedReleases';
+import { releaseParams } from '../services/ytmusic';
+import { releaseTarget, useSongMenu } from '../components/SongMenu';
 import { usePlayerSummary } from '../context/PlayerContext';
 import { useTheme } from '../context/ThemeContext';
 import { getListeningProfile, uniqueSongs } from '../store/listeningProfile';
@@ -23,7 +26,17 @@ const LIBRARY_GRID_SPACING = 12;
 const LINK_ICON_SIZE = 24;
 const LINK_ICON_GAP = 16;
 
-type ShelfCardItem = { key: string; title: string; subtitle: string; cover?: string; onPress: () => void; current?: boolean };
+type ShelfCardItem = { key: string; title: string; subtitle: string; cover?: string; onPress: () => void; onLongPress?: () => void; current?: boolean };
+
+function useReleaseCard(navigation: any) {
+    const menu = useSongMenu();
+    return useCallback((item: Album | Playlist): ShelfCardItem => ({
+        key: releaseKey(item), title: item.title, cover: API.getCoverUrl(item.cover, 320),
+        subtitle: isPlaylist(item) ? item.creatorName || 'Playlist' : item.artist?.name || item.artists?.[0]?.name || 'Album',
+        onPress: () => navigation.navigate('AlbumDetail', releaseParams(item)),
+        onLongPress: () => menu(releaseTarget(item), navigation),
+    }), [menu, navigation]);
+}
 
 function SectionHeader({ title, onShowAll, c }: { title: string; onShowAll?: () => void; c: GXColors }) {
     return (
@@ -40,7 +53,7 @@ function SectionHeader({ title, onShowAll, c }: { title: string; onShowAll?: () 
 
 function ShelfCard({ item, c, width = SHELF_CARD_WIDTH }: { item: ShelfCardItem; c: GXColors; width?: number }) {
     return (
-        <TouchableOpacity style={{ width }} onPress={item.onPress} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel={item.title}>
+        <TouchableOpacity style={{ width }} onPress={item.onPress} onLongPress={item.onLongPress} activeOpacity={0.85} accessibilityRole="button" accessibilityLabel={item.title}>
             <View style={[styles.cardArt, { width, height: width, backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]}>
                 {item.cover ? <Image source={{ uri: item.cover }} style={StyleSheet.absoluteFill} /> : <Ionicons name="musical-notes" size={40} color={c.onSurfaceVariant} />}
             </View>
@@ -63,12 +76,6 @@ function NewShelfCard({ icon, label, subtitle, onPress, c, width = SHELF_CARD_WI
     );
 }
 
-function playlistCover(playlist: ImportedPlaylist): string | undefined {
-    if (playlist.cover) return playlist.cover;
-    const first = playlist.tracks.find(track => track.resolved?.album?.cover)?.resolved;
-    return first ? API.getCoverUrl(first.album?.cover, 320) : undefined;
-}
-
 export default function LibraryScreen({ navigation }: any) {
     const { colors, theme } = useTheme();
     useScreenStatusBar(theme === 'soundwave' ? 'dark-content' : 'light-content', colors.background);
@@ -76,6 +83,8 @@ export default function LibraryScreen({ navigation }: any) {
     const { playTrack, currentTrack } = usePlayerSummary();
     const [playlists, setPlaylists] = useState<ImportedPlaylist[]>([]);
     const [liked, setLiked] = useState<Track[]>([]);
+    const releases = useLikedReleases();
+    const releaseCard = useReleaseCard(navigation);
     const [recent, setRecent] = useState<Track[]>([]);
     const [refreshing, setRefreshing] = useState(false);
     const [ytPlaylists, setYtPlaylists] = useState<YouTubePlaylist[] | null>(null);
@@ -102,10 +111,8 @@ export default function LibraryScreen({ navigation }: any) {
     });
 
     const playlistItem = (playlist: ImportedPlaylist): ShelfCardItem => ({
-        key: `pl-${playlist.id}`,
-        title: playlist.title,
+        ...releaseCard(importedRelease(playlist)),
         subtitle: `Playlist · ${playlist.tracks.length} songs`,
-        cover: playlistCover(playlist),
         onPress: () => navigation.navigate('Profile', { openPlaylistId: playlist.id }),
     });
 
@@ -165,6 +172,8 @@ export default function LibraryScreen({ navigation }: any) {
                     <NewShelfCard icon="heart" label="Liked on YouTube" subtitle="Playlist" onPress={() => navigation.navigate('AlbumDetail', { collection: 'youtubeLiked' })} c={c} />
                 ), 1)}
                 {liked.length > 0 && gridShelf('Liked songs', liked.map(track => trackItem(track, 'liked')), 'liked')}
+                {!!releases?.likedAlbums.length && gridShelf('Liked albums', releases.likedAlbums.map(releaseCard), 'likedAlbums')}
+                {!!releases?.likedPlaylists.length && gridShelf('Liked playlists', releases.likedPlaylists.map(releaseCard), 'likedPlaylists')}
                 {recent.length > 0 && gridShelf('Recently played', recent.map(track => trackItem(track, 'recent')), 'recent')}
             </ScrollView>
         </SafeAreaView>
@@ -173,16 +182,21 @@ export default function LibraryScreen({ navigation }: any) {
 
 // LibraryGridPage: the whole shelf as a grid.
 export function LibraryGridPage({ navigation, route }: any) {
-    const kind: 'liked' | 'recent' | 'playlists' | 'youtube' = route?.params?.kind ?? 'liked';
+    const kind: 'liked' | 'recent' | 'playlists' | 'youtube' | 'likedAlbums' | 'likedPlaylists' = route?.params?.kind ?? 'liked';
+    const releaseGrid = kind === 'likedAlbums' || kind === 'likedPlaylists';
+    const releases = useLikedReleases(releaseGrid);
+    const releaseCard = useReleaseCard(navigation);
     const { theme } = useTheme();
     const c = theme === 'soundwave' ? GX_LIGHT : GX_DARK;
     const { playTrack, currentTrack } = usePlayerSummary();
     const { width } = useWindowDimensions();
     const columns = Math.max(2, Math.floor((width - PAGE_GUTTER * 2 + LIBRARY_GRID_SPACING) / (SHELF_CARD_WIDTH + LIBRARY_GRID_SPACING)));
     const cardWidth = (width - PAGE_GUTTER * 2 - LIBRARY_GRID_SPACING * (columns - 1)) / columns;
-    const [items, setItems] = useState<ShelfCardItem[]>([]);
+    const [otherItems, setItems] = useState<ShelfCardItem[]>([]);
+    const items = releaseGrid ? (releases?.[kind] ?? []).map(releaseCard) : otherItems;
 
     useFocusEffect(useCallback(() => {
+        if (releaseGrid) return;
         let live = true;
         (async () => {
             if (kind === 'youtube') {
@@ -196,8 +210,8 @@ export function LibraryGridPage({ navigation, route }: any) {
             if (kind === 'playlists') {
                 const all = await getImportedPlaylists();
                 if (live) setItems(all.map(playlist => ({
-                    key: `pl-${playlist.id}`, title: playlist.title, subtitle: `Playlist · ${playlist.tracks.length} songs`,
-                    cover: playlistCover(playlist), onPress: () => navigation.navigate('Profile', { openPlaylistId: playlist.id }),
+                    ...releaseCard(importedRelease(playlist)), subtitle: `Playlist · ${playlist.tracks.length} songs`,
+                    onPress: () => navigation.navigate('Profile', { openPlaylistId: playlist.id }),
                 })));
                 return;
             }
@@ -209,9 +223,9 @@ export function LibraryGridPage({ navigation, route }: any) {
             })));
         })();
         return () => { live = false; };
-    }, [kind, navigation, playTrack, currentTrack]));
+    }, [kind, releaseGrid, releaseCard, navigation, playTrack, currentTrack]));
 
-    const title = kind === 'liked' ? 'Liked songs' : kind === 'recent' ? 'Recently played' : kind === 'youtube' ? 'From YouTube' : 'Playlists';
+    const title = { liked: 'Liked songs', likedAlbums: 'Liked albums', likedPlaylists: 'Liked playlists', recent: 'Recently played', youtube: 'From YouTube', playlists: 'Playlists' }[kind];
 
     return (
         <SafeAreaView style={[styles.root, { backgroundColor: c.background }]} edges={['top']}>

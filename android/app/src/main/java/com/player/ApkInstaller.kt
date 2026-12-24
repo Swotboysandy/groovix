@@ -10,16 +10,24 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import com.brentvatne.exoplayer.RemoteControlHooks
+import com.facebook.react.ReactApplication
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.common.LifecycleState
+import com.facebook.react.interfaces.fabric.ReactSurface
+import com.facebook.react.uimanager.UIManagerHelper
+import com.facebook.react.uimanager.common.UIManagerType
 import java.io.File
 
 /**
@@ -27,9 +35,82 @@ import java.io.File
  * Uses FileProvider so the content:// URI is readable by the installer on Android 7+.
  */
 class ApkInstaller(reactContext: ReactApplicationContext) :
-    ReactContextBaseJavaModule(reactContext) {
+    ReactContextBaseJavaModule(reactContext), LifecycleEventListener {
 
     override fun getName() = "ApkInstaller"
+
+    // ReactDelegate unloads only its Activity surface. This one belongs to the
+    // application ReactHost and never attaches to an Activity window.
+    private var playerSurface: ReactSurface? = null
+    private var session = 0
+    private var taskGone = false
+
+    init {
+        reactContext.addLifecycleEventListener(this)
+        RemoteControlHooks.onTaskRemoved = Runnable { onHostDestroy() }
+    }
+
+    @ReactMethod
+    fun ensurePlayerSurface(promise: Promise) {
+        reactApplicationContext.runOnUiQueueThread {
+            if (playerSurface == null) {
+                val app = reactApplicationContext.applicationContext
+                val host = checkNotNull((app as ReactApplication).reactHost)
+                session++
+                val props = Bundle().apply { putInt("session", session) }
+                playerSurface = host.createSurface(app, "GroovixPlayback", props)
+                playerSurface?.start()
+            }
+            promise.resolve(session)
+        }
+    }
+
+    private fun closeIfIdle() {
+        if (!taskGone || RemoteControlHooks.playbackWanted) return
+        if (RemoteControlHooks.paused) {
+            RemoteControlHooks.paused = false
+            RemoteControlHooks.setPlaybackWanted(reactApplicationContext, false)
+        }
+        playerSurface?.stop() // Fabric drops Video, releasing ExoPlayer and unbinding the service.
+        playerSurface = null
+    }
+
+    // The headless task keeps timers running. RN 0.84 independently pauses
+    // both Fabric mounts (source changes) and event beats (load, end, error).
+    // Resume only those listeners, leaving the Activity and AppState alone.
+    private fun backgroundMounts(enabled: Boolean) {
+        if (reactApplicationContext.lifecycleState == LifecycleState.RESUMED) return
+        val fabric = UIManagerHelper.getUIManager(reactApplicationContext, UIManagerType.FABRIC) ?: return
+        fun update(listener: LifecycleEventListener?) {
+            if (enabled) listener?.onHostResume() else listener?.onHostPause()
+        }
+        update(fabric as? LifecycleEventListener)
+        update(fabric.eventDispatcher as? LifecycleEventListener)
+    }
+
+    // This module registers before Fabric. Wait for its pause/destroy callbacks
+    // to finish before resuming mounts and event dispatch for playback.
+    private fun resumeAfterLifecycleDispatch() {
+        if (!RemoteControlHooks.playbackWanted) return
+        val context = reactApplicationContext
+        context.runOnUiQueueThread {
+            if (RemoteControlHooks.playbackWanted && context.hasActiveReactInstance()) backgroundMounts(true)
+        }
+    }
+
+    override fun onHostPause() = resumeAfterLifecycleDispatch()
+
+    override fun onHostResume() {
+        taskGone = false
+        if (RemoteControlHooks.playbackWanted) RemoteControlHooks.setPlaybackWanted(reactApplicationContext, true)
+    }
+
+    override fun onHostDestroy() {
+        taskGone = true
+        // FabricEventDispatcher stops again on destroy, even after onHostPause.
+        resumeAfterLifecycleDispatch()
+        closeIfIdle()
+    }
 
     // While music plays, a headless JS task keeps React Native's timers and
     // rendering running in the background, so the next song starts as fast as
@@ -51,43 +132,73 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
 
     private fun holdAwake(on: Boolean) {
         try {
-            if (on) { cpuLock.acquire(); wifiLock.acquire() }
-            else {
-                if (cpuLock.isHeld) cpuLock.release()
-                if (wifiLock.isHeld) wifiLock.release()
-            }
+            if (on && !cpuLock.isHeld) cpuLock.acquire()
+            if (!on && cpuLock.isHeld) cpuLock.release()
+        } catch (_: Exception) { }
+        try {
+            if (on && !wifiLock.isHeld) wifiLock.acquire()
+            if (!on && wifiLock.isHeld) wifiLock.release()
         } catch (_: Exception) { }
     }
 
     override fun invalidate() {
-        holdAwake(false)
+        reactApplicationContext.removeLifecycleEventListener(this)
+        RemoteControlHooks.onTaskRemoved = null
+        stopKeepAlive()
         super.invalidate()
     }
 
     @ReactMethod
-    fun startKeepAlive() {
+    fun startKeepAlive() { beginPlayback("") }
+
+    // Submit the Android start request before returning to the JS tap handler.
+    // Queue the title and headless task first, ahead of onStartCommand on main.
+    @ReactMethod(isBlockingSynchronousMethod = true)
+    fun beginPlayback(title: String): Boolean {
         val context = reactApplicationContext
+        val startNow = !RemoteControlHooks.playbackWanted && !RemoteControlHooks.pausedInForeground
         context.runOnUiQueueThread {
-            holdAwake(true)
+            RemoteControlHooks.playbackTitle = title.takeIf { it.isNotBlank() }
+            RemoteControlHooks.paused = false
+            if (startNow) RemoteControlHooks.playbackWanted = true
+            else RemoteControlHooks.setPlaybackWanted(context, true)
             if (keepAliveTaskId != null) return@runOnUiQueueThread
+            holdAwake(true)
+            backgroundMounts(true)
             try {
                 keepAliveTaskId = com.facebook.react.jstasks.HeadlessJsTaskContext.getInstance(context)
                     .startTask(com.facebook.react.jstasks.HeadlessJsTaskConfig("GroovixKeepAlive", com.facebook.react.bridge.Arguments.createMap(), 0, true))
-            } catch (_: Exception) { }
+            } catch (e: Exception) {
+                android.util.Log.w("Groovix", "Could not start playback timers", e)
+            }
         }
+        if (startNow) RemoteControlHooks.requestStart(context)
+        return true
     }
 
-    @ReactMethod
-    fun stopKeepAlive() {
+    // Enqueue stop and play in JS call order, even for rapid pause/play taps.
+    @ReactMethod(isBlockingSynchronousMethod = true)
+    fun pauseKeepAlive(): Boolean = finishPlayback(true)
+
+    @ReactMethod(isBlockingSynchronousMethod = true)
+    fun stopKeepAlive(): Boolean = finishPlayback(false)
+
+    private fun finishPlayback(paused: Boolean): Boolean {
         val context = reactApplicationContext
         context.runOnUiQueueThread {
             holdAwake(false)
+            RemoteControlHooks.paused = paused && !taskGone
+            RemoteControlHooks.playbackTitle = null
+            RemoteControlHooks.setPlaybackWanted(context, false)
+            if (context.hasActiveReactInstance()) backgroundMounts(false)
+            closeIfIdle()
             val id = keepAliveTaskId ?: return@runOnUiQueueThread
             keepAliveTaskId = null
             try {
                 com.facebook.react.jstasks.HeadlessJsTaskContext.getInstance(context).finishTask(id)
             } catch (_: Exception) { }
         }
+        return true
     }
 
     /** Posts "Update available" to the notification shade; tapping it opens Groovix. */

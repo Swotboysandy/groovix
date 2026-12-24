@@ -1,12 +1,12 @@
-import { searchWithPlaybackFallback, searchYouTube, type SearchPage } from '../services/search';
+import { appendSearchRows, searchWithPlaybackFallback, searchYouTube, type SearchPage } from '../services/search';
 import Button from '../components/Button';
 import { matchesSearch, searchTrackScore } from '../services/searchRanking';
 import { haptic } from '../services/haptics';
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
 import { ProfileCircle } from '../components/GlassHeader';
-import { useSongMenu } from '../components/SongMenu';
-import { searchSuggestions as ytSearchSuggestions, searchMusic, trackIds, youtubeBrowseParams } from '../services/ytmusic';
+import { releaseTarget, useSongMenu } from '../components/SongMenu';
+import { searchSuggestions as ytSearchSuggestions, releaseParams, trackIds, youtubeBrowseParams } from '../services/ytmusic';
 import { addSearchHistory, clearSearchHistory, getSearchHistory, removeSearchHistory } from '../store/searchHistory';
 import {
     View, Text, TextInput, TouchableOpacity, Image,
@@ -28,6 +28,7 @@ import { normalizeMusicText } from '../services/musicMatching';
 import { GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH } from '../theme/groovix';
 
 type FilterTab = 'all' | 'songs' | 'albums' | 'artists' | 'playlists';
+type OverviewGroup = { section: 'Songs' | 'Artists' | 'Albums' | 'Playlists'; count: number };
 
 type SearchSuggestion = {
     key: string;
@@ -112,6 +113,7 @@ export default function TrackListScreen() {
     const [source, setSource] = useState<'online' | 'library'>('online');
     const [tracks, setTracks] = useState<Track[]>([]);
     const [topBrowse, setTopBrowse] = useState<Album | Artist | Playlist | undefined>();
+    const [overview, setOverview] = useState<OverviewGroup[]>([]);
     const [albums, setAlbums] = useState<Album[]>([]);
     const [artists, setArtists] = useState<Artist[]>([]);
     const [playlists, setPlaylists] = useState<Playlist[]>([]);
@@ -119,7 +121,6 @@ export default function TrackListScreen() {
     const [activeFilter, setActiveFilter] = useState<FilterTab>('all');
     const [hasSearched, setHasSearched] = useState(false);
     const [submittedQuery, setSubmittedQuery] = useState('');
-    const [searchProvider, setSearchProvider] = useState<'youtube' | 'playback'>('youtube');
     const [searchError, setSearchError] = useState<string | null>(null);
     const [personalTracks, setPersonalTracks] = useState<Track[]>([]);
     const [relatedSeed, setRelatedSeed] = useState<Track | undefined>();
@@ -247,25 +248,44 @@ export default function TrackListScreen() {
         setSubmittedQuery(q);
         setSearchError(null);
         setTopBrowse(undefined);
+        setOverview([]);
         setRelatedSeed(undefined);
         setRelatedTracks([]);
         setTracks([]); setAlbums([]); setArtists([]); setPlaylists([]);
         try {
-            const results: SearchPage = await searchWithPlaybackFallback(q, filter);
+            let shown: SearchPage | undefined;
+            const show = (results: SearchPage) => {
+                if (requestId !== searchRequestId.current || shown === results) return;
+                // Music can replace a provisional Top result and its section order once.
+                const last = shown?.provider === 'playback' && results.provider === 'youtube' ? undefined : shown;
+                shown = results;
+                setLoading(false);
+                if (filter === 'all') {
+                    if (!last) setTopBrowse(results.topBrowse ?? (results.tracks.length ? undefined
+                        : results.artists[0] ?? results.albums[0] ?? results.playlists[0]));
+                    // Keep the first visible sections in place even if, e.g.,
+                    // an album arrives before the first song.
+                    const groups: OverviewGroup[] = [
+                        { section: 'Songs', count: results.tracks.length - (last?.tracks.length ?? 0) },
+                        { section: 'Artists', count: results.artists.length - (last?.artists.length ?? 0) },
+                        { section: 'Albums', count: results.albums.length - (last?.albums.length ?? 0) },
+                        { section: 'Playlists', count: results.playlists.length - (last?.playlists.length ?? 0) },
+                    ];
+                    setOverview(current => [...(last ? current : []), ...groups.filter(group => group.count > 0)]);
+                }
+                if (!last?.continuation) setSearchContinuation(results.continuation);
+                // A continuation may have arrived since the last snapshot.
+                const merge = <T extends Track | Album | Artist | Playlist>(before: T[] | undefined, next: T[]) =>
+                    (current: T[]) => !before || current === before ? next : appendSearchRows(current, next.slice(before.length));
+                setTracks(merge(last?.tracks, results.tracks));
+                setAlbums(merge(last?.albums, results.albums));
+                setArtists(merge(last?.artists, results.artists));
+                setPlaylists(merge(last?.playlists, results.playlists));
+                if (filter === 'all' || filter === 'songs') setRelatedSeed(results.tracks[0]);
+            };
+            const results = await searchWithPlaybackFallback(q, filter, undefined, show);
             if (requestId !== searchRequestId.current) return;
-            setSearchProvider(results.provider);
-            setTopBrowse(results.topBrowse);
-            setSearchContinuation(results.continuation);
-            // Preserve YouTube's ranking and browse ids; never locally re-rank provider results.
-            const rankedTracks = results.tracks;
-            const rankedAlbums = results.albums;
-            const rankedArtists = results.artists;
-            const rankedPlaylists = results.playlists;
-            setTracks(rankedTracks);
-            if (filter === 'all' || filter === 'songs') setRelatedSeed(rankedTracks[0]);
-            setAlbums(rankedAlbums);
-            setArtists(rankedArtists);
-            setPlaylists(rankedPlaylists);
+            show(results);
             const totalResults = results.tracks.length + results.albums.length + results.artists.length + results.playlists.length;
             if (totalResults === 0) {
                 setTracks([]);
@@ -308,20 +328,12 @@ export default function TrackListScreen() {
         paginationRequestId.current = requestId;
         setLoadingMore(true);
         try {
-            const page = await searchMusic(submittedQuery, activeFilter, token);
+            const page = await searchWithPlaybackFallback(submittedQuery, activeFilter, token);
             if (requestId !== searchRequestId.current) return;
-            const append = <T extends { id: string | number; ytBrowseId?: string; ytVideoId?: string }>(previous: T[], incoming: T[]): T[] => {
-                const seen = new Set(previous.map(item => item.ytBrowseId ?? item.ytVideoId ?? item.id));
-                return [...previous, ...incoming.filter(item => {
-                    const key = item.ytBrowseId ?? item.ytVideoId ?? item.id;
-                    if (seen.has(key)) return false;
-                    seen.add(key); return true;
-                })];
-            };
-            setTracks(previous => append(previous, page.tracks));
-            setAlbums(previous => append(previous, page.albums));
-            setArtists(previous => append(previous, page.artists));
-            setPlaylists(previous => append(previous, page.playlists));
+            setTracks(previous => appendSearchRows(previous, page.tracks));
+            setAlbums(previous => appendSearchRows(previous, page.albums));
+            setArtists(previous => appendSearchRows(previous, page.artists));
+            setPlaylists(previous => appendSearchRows(previous, page.playlists));
             setSearchContinuation(page.continuation === token ? null : page.continuation);
         } catch {
             if (requestId === searchRequestId.current) showDialog({ title: 'Could not load more', message: 'Try again to load more search results.' });
@@ -412,8 +424,8 @@ export default function TrackListScreen() {
     );
 
     // BrowseRow: circle art for artists, rounded for the rest.
-    const renderBrowseRow = (key: string, title: string, subtitle: string, image: string | undefined, circle: boolean, onPress: () => void) => (
-        <TouchableOpacity key={key} style={styles.row} onPress={onPress} activeOpacity={0.7}>
+    const renderBrowseRow = (key: string, title: string, subtitle: string, image: string | undefined, circle: boolean, onPress: () => void, item?: Album | Artist | Playlist) => (
+        <TouchableOpacity key={key} style={styles.row} onPress={onPress} onLongPress={item && !('name' in item) ? () => songMenu(releaseTarget(item), nav) : undefined} activeOpacity={0.7}>
             <Image source={{ uri: API.getCoverUrl(image, 160) }} style={[styles.rowArt, { borderRadius: circle ? 26 : 8, backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]} />
             <View style={styles.rowCopy}>
                 <Text style={[GX_TYPE.titleMedium, { color: c.onBackground }]} numberOfLines={1}>{title}</Text>
@@ -428,7 +440,7 @@ export default function TrackListScreen() {
         nodes.flatMap((node, index) => index < nodes.length - 1 ? [node, divider(`${prefix}-div-${index}`)] : [node]);
 
     const openArtist = (artist: Artist) => nav.navigate('AlbumDetail', artist.ytBrowseId ? youtubeBrowseParams(artist) : { artistId: artist.id, artistData: artist });
-    const openAlbum = (album: Album) => { if (album.id) nav.navigate('AlbumDetail', album.ytBrowseId ? youtubeBrowseParams(album) : { albumId: album.id, albumData: album }); };
+    const openRelease = (item: Album | Playlist) => nav.navigate('AlbumDetail', releaseParams(item));
 
     const sectionTitle = (title: string) => (
         <Text key={`section-${title}`} style={[GX_TYPE.titleSmall, styles.sectionTitle, { color: c.onSurface }]}>{title}</Text>
@@ -500,7 +512,7 @@ export default function TrackListScreen() {
                         'name' in item ? item.name : item.title,
                         'name' in item ? 'Artist' : typeof item.id === 'string' ? 'Playlist' : 'Album',
                         'name' in item ? item.picture : item.cover, 'name' in item,
-                        () => nav.navigate('AlbumDetail', youtubeBrowseParams(item))))}
+                        () => nav.navigate('AlbumDetail', youtubeBrowseParams(item)), item))}
                     {suggestionsLoading && !typeaheadTracks.length && skeleton}
                 </ScrollView>
             );
@@ -556,18 +568,18 @@ export default function TrackListScreen() {
             return <Text style={[GX_TYPE.bodyMedium, styles.message, { color: c.onSurfaceVariant }]}>{searchError || 'No results found'}</Text>;
         }
 
-        const visibleBrowse = <T extends { ytBrowseId?: string }>(items: T[], category: FilterTab) => {
+        const visibleBrowse = <T extends Album | Artist | Playlist>(items: T[], category: FilterTab) => {
             if (activeFilter !== 'all') return activeFilter === category ? items : [];
             const topId = topBrowse?.ytBrowseId;
-            return (topId ? items.filter(item => item.ytBrowseId !== topId) : items).slice(0, 4);
+            return items.filter(item => item !== topBrowse && (!topId || item.ytBrowseId !== topId)).slice(0, 4);
         };
         const albumRows = visibleBrowse(albums, 'albums').map(album => renderBrowseRow(`album-${album.ytBrowseId ?? album.id}`, album.title,
-            ['Album', album.artist?.name, album.releaseDate?.slice(0, 4)].filter(Boolean).join(' · '), album.cover, false, () => openAlbum(album)));
+            ['Album', album.artist?.name, album.releaseDate?.slice(0, 4)].filter(Boolean).join(' · '), album.cover, false, () => openRelease(album), album));
         const artistRows = visibleBrowse(artists, 'artists').map(artist => renderBrowseRow(`artist-${artist.ytBrowseId ?? artist.id}`, artist.name, 'Artist', artist.picture, true, () => openArtist(artist)));
         const playlistRows = visibleBrowse(playlists, 'playlists').map(playlist => renderBrowseRow(`playlist-${playlist.ytBrowseId ?? playlist.id}`, playlist.title,
-            ['Playlist', playlist.creatorName, playlist.numberOfTracks ? `${playlist.numberOfTracks} songs` : '', formatCatalogDuration(playlist.duration)].filter(Boolean).join(' · '), playlist.cover, false, () => nav.navigate('AlbumDetail', playlist.ytBrowseId ? youtubeBrowseParams(playlist) : { playlistId: playlist.id, playlistData: playlist })));
+            ['Playlist', playlist.creatorName, playlist.numberOfTracks ? `${playlist.numberOfTracks} songs` : '', formatCatalogDuration(playlist.duration)].filter(Boolean).join(' · '), playlist.cover, false, () => openRelease(playlist), playlist));
         const visibleSongs = activeFilter === 'all' ? tracks.slice(topBrowse ? 0 : 1, 6) : activeFilter === 'songs' ? tracks : [];
-        const songs = visibleSongs.map(track => renderSongRow(track, `song-${track.ytVideoId ?? track.id}`));
+        const songs = visibleSongs.map(track => renderSongRow(track, `song-${track.ytVideoId ?? `${track.source}-${track.id}`}`));
         const body: React.ReactNode[] = [];
         if (activeFilter === 'all') {
             if (topBrowse) body.push(<View key="top-browse">
@@ -575,13 +587,26 @@ export default function TrackListScreen() {
                 {renderBrowseRow('top-browse-row', 'name' in topBrowse ? topBrowse.name : topBrowse.title,
                     'name' in topBrowse ? 'Artist' : typeof topBrowse.id === 'string' ? 'Playlist' : 'Album',
                     'name' in topBrowse ? topBrowse.picture : topBrowse.cover, 'name' in topBrowse,
-                    () => nav.navigate('AlbumDetail', youtubeBrowseParams(topBrowse)))}
+                    () => 'name' in topBrowse ? openArtist(topBrowse) : openRelease(topBrowse), topBrowse)}
             </View>);
             else if (topResult) body.push(<View key="top">{renderTopResult(topResult)}</View>);
-            if (songs.length) body.push(sectionTitle('Songs'), ...withDividers(songs, 'songs'));
-            if (artistRows.length) body.push(sectionTitle('Artists'), ...withDividers(artistRows, 'artists'));
-            if (albumRows.length) body.push(sectionTitle('Albums'), ...withDividers(albumRows, 'albums'));
-            if (playlistRows.length) body.push(sectionTitle('Playlists'), ...withDividers(playlistRows, 'playlists'));
+            const rows = { Songs: songs, Artists: artistRows, Albums: albumRows, Playlists: playlistRows };
+            const topSection = !topBrowse ? 'Songs' : 'name' in topBrowse ? 'Artists' : typeof topBrowse.id === 'string' ? 'Playlists' : 'Albums';
+            const headings = new Set<string>();
+            let lastHeading = '';
+            let skippedTop = false;
+            overview.forEach(({ section, count }, index) => {
+                const skip = !skippedTop && section === topSection;
+                if (skip) skippedTop = true;
+                const added = rows[section].splice(0, count - Number(skip));
+                if (!added.length) return;
+                if (!headings.has(section)) body.push(sectionTitle(section));
+                else if (lastHeading !== section) body.push(<Text key={`more-${index}`} style={[GX_TYPE.titleSmall, styles.sectionTitle, { color: c.onSurface }]}>More {section.toLowerCase()}</Text>);
+                else body.push(divider(`more-${index}`));
+                lastHeading = section;
+                headings.add(section);
+                body.push(...withDividers(added, `group-${index}`));
+            });
         } else {
             const rows = activeFilter === 'songs' ? songs : activeFilter === 'albums' ? albumRows : activeFilter === 'artists' ? artistRows : playlistRows;
             if (rows.length === 0) return <Text style={[GX_TYPE.bodyMedium, styles.message, { color: c.onSurfaceVariant }]}>No results for “{submittedQuery}”</Text>;
@@ -695,9 +720,6 @@ export default function TrackListScreen() {
                 </ScrollView>
             )}
 
-            {source === 'online' && hasSearched && !loading && searchProvider === 'playback' && query.trim() === submittedQuery && (
-                <Text style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant, marginHorizontal: PAGE_GUTTER }]}>Results from playback catalog</Text>
-            )}
             {renderContent()}
         </SafeAreaView>
     );

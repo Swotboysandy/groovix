@@ -44,6 +44,9 @@ class MainApplication : Application(), ReactApplication {
     // Next / Previous from the notification, lock screen or headphones go to the app's queue.
     RemoteControlHooks.onNext = Runnable { emitRemote("next") }
     RemoteControlHooks.onPrevious = Runnable { emitRemote("previous") }
+    RemoteControlHooks.onPause = Runnable { emitRemote("pause") }
+    RemoteControlHooks.onStop = Runnable { emitRemote("stop") }
+    RemoteControlHooks.onPlay = Runnable { emitRemote("play") }
     loadReactNative(this)
   }
 

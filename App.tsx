@@ -30,7 +30,7 @@ import GoogleSignInNudge from './src/components/GoogleSignInNudge';
 import PlayerNotices from './src/components/PlayerNotices';
 import BrandIntro from './src/components/BrandIntro';
 import DeviceAccessGate from './src/components/DeviceAccessGate';
-import { PlayerProvider } from './src/context/PlayerContext';
+import { AppPlayerProvider } from './src/context/PlayerContext';
 import { JamProvider, useJam } from './src/context/JamContext';
 import { getPrefs } from './src/store/preferences';
 import { AppResetContext } from './src/context/AppContext';
@@ -285,7 +285,7 @@ export default function App() {
       <SafeAreaProvider>
         <DeviceAccessGate>
           <AppResetContext.Provider value={() => setNeedsOnboarding(true)}>
-            <PlayerProvider>
+            <AppPlayerProvider>
               <JamProvider>
                 <ThemeProvider>
                   <DialogProvider>
@@ -296,7 +296,7 @@ export default function App() {
                   </DialogProvider>
                 </ThemeProvider>
               </JamProvider>
-            </PlayerProvider>
+            </AppPlayerProvider>
           </AppResetContext.Provider>
         </DeviceAccessGate>
       </SafeAreaProvider>

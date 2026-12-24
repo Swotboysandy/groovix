@@ -6,6 +6,7 @@ import CryptoJS from 'crypto-js';
 import { normalizeMusicText, sameRecording, bestRecording, looseSameRecording } from './services/musicMatching';
 import { catalogRequest, objectRecord } from './services/catalogRequest';
 import { fetchLyrics, LYRICS_SOURCES } from './services/lyrics';
+import { decodeEntities } from './services/lyrics/parsers';
 
 let lastLyricsSource: string | null = null;
 /** The provider that answered the most recent lyrics lookup, for "Lyrics by …". */
@@ -67,13 +68,21 @@ async function hifiFetch(url: string, timeoutMs = API_TIMEOUT_MS, lastTry = fals
 // Catalogue hosts, tried in order: the hifi server first, Monochrome as backup.
 const CATALOG_URLS = [HIFI_API_URL, MONOCHROME_URL].filter(Boolean);
 
+async function tidalCatalogFetch(base: string, path: string, timeoutMs = API_TIMEOUT_MS) {
+    if (base === HIFI_API_URL && Date.now() < hifiRestUntil) throw new Error('Stream server is resting');
+    const response = await fetchWithTimeout(`${base}${path}`, undefined, timeoutMs);
+    // HTML on a Tidal path doesn't mean the FLAC endpoint is asleep.
+    if (/text\/html/i.test(response.headers?.get?.('content-type') || '')) throw new Error('Invalid catalogue response');
+    return response;
+}
+
 /** The first OK catalogue response for [path], or the last failure. */
 async function catalogFetch(path: string): Promise<Response> {
     let last: Response | null = null;
     let error: unknown = null;
     for (const base of CATALOG_URLS) {
         try {
-            const response = await fetchWithTimeout(`${base}${path}`);
+            const response = await tidalCatalogFetch(base, path);
             if (response.ok) return response;
             last = response;
         } catch (e) { error = e; }
@@ -100,22 +109,30 @@ function stableNumericId(value: string): number {
     return (hash >>> 0) || 1;
 }
 
+// Decode one layer only, even when a numeric entity expands to an ampersand.
+function catalogText(value: string): string {
+    return value.replace(/&(?:#(?:x[\da-f]+|\d+)|[a-z]+);/gi, entity => {
+        try { return decodeEntities(entity.replace('&#X', '&#x')); }
+        catch { return entity; } // An out-of-range code point must not discard the batch.
+    });
+}
+
 function mapAudiusTrack(item: any): Track {
     const providerId = String(item?.id || '');
     const artwork = item?.artwork || {};
     return {
         id: stableNumericId(`audius:${providerId}`),
         providerId,
-        title: item?.title || 'Unknown track',
+        title: catalogText(item?.title || 'Unknown track'),
         duration: Number(item?.duration) || 0,
         artist: {
             id: stableNumericId(`audius-user:${item?.user?.id || item?.user?.name || ''}`),
-            name: item?.user?.name || 'Unknown artist',
+            name: catalogText(item?.user?.name || 'Unknown artist'),
             picture: item?.user?.profile_picture?.['480x480'] || item?.user?.profile_picture?.['150x150'],
         },
         album: {
             id: stableNumericId(`audius-album:${item?.album_name || providerId}`),
-            title: item?.album_name || '',
+            title: catalogText(item?.album_name || ''),
             cover: artwork['1000x1000'] || artwork['480x480'] || artwork['150x150'] || '',
         },
         audioQuality: 'MP3',
@@ -495,6 +512,7 @@ async function resolveViaSaavn(track: Track, quality: AppStreamQuality): Promise
     if (!title) return null;
 
     try {
+        if (track.source === 'jiosaavn' && track.providerId) return saavnDetail(track.providerId, track, quality);
         // Title without "(From …)" plus the first artist: JioSaavn ranks that best.
         const query = `${title.replace(/\s*[([][^)\]]*[)\]]/g, '')} ${artist.split(/,|&/)[0]}`.trim();
         const response = await fetchWithTimeout(`${SAAVN_SEARCH_URL}${encodeURIComponent(query)}`);
@@ -532,6 +550,14 @@ async function resolveViaSaavn(track: Track, quality: AppStreamQuality): Promise
         // The rhythmax detail worker is gone (Cloudflare 1042); JioSaavn's own
         // web API returns the same song record from the perma URL's token.
         const token = String(best.item.perma_url).split('/').filter(Boolean).pop() || '';
+        return saavnDetail(token, track, quality);
+    } catch {
+        return null;
+    }
+}
+
+async function saavnDetail(token: string, track: Track, quality: AppStreamQuality): Promise<StreamData | null> {
+    try {
         const detailResponse = await fetchWithTimeout(`${SAAVN_DETAIL_URL}${encodeURIComponent(token)}`);
         if (!detailResponse.ok) return null;
         const detailJson: any = await detailResponse.json();
@@ -578,23 +604,23 @@ function mapTidalItem(item: any): Track {
         .filter((artist: any) => Number(artist?.id) > 0 && typeof artist?.name === 'string' && artist.name.trim())
         .map((artist: any) => ({
             id: Number(artist.id),
-            name: artist.name.trim(),
+            name: catalogText(artist.name).trim(),
             picture: typeof artist.picture === 'string' ? artist.picture : undefined,
         }));
     const primaryArtist = item?.artist || artists[0];
     return {
         id: Number(item.id),
-        title: String(item.title || '').trim(),
+        title: catalogText(String(item.title || '')).trim(),
         duration: Number(item.duration) || 0,
         artist: {
             id: Number(primaryArtist?.id) || 0,
-            name: String(primaryArtist?.name || '').trim(),
+            name: item?.artist ? catalogText(String(item.artist.name || '')).trim() : artists[0]?.name ?? '',
             picture: typeof primaryArtist?.picture === 'string' ? primaryArtist.picture : undefined,
         },
         artists,
         album: {
             id: Number(item.album?.id) || 0,
-            title: String(item.album?.title || '').trim(),
+            title: catalogText(String(item.album?.title || '')).trim(),
             cover: typeof item.album?.cover === 'string' ? item.album.cover : '',
         },
         audioQuality: highestAvailableQuality(item.audioQuality, tags),
@@ -610,7 +636,7 @@ function mapTidalItem(item: any): Track {
 
 function mapTidalArtist(item: any): Artist | null {
     const id = Number(item?.id);
-    const name = typeof item?.name === 'string' ? item.name.trim() : '';
+    const name = typeof item?.name === 'string' ? catalogText(item.name).trim() : '';
     if (!id || !name) return null;
     return {
         id,
@@ -625,7 +651,7 @@ function mapTidalArtist(item: any): Artist | null {
 
 function mapTidalAlbum(item: any): Album | null {
     const id = Number(item?.id);
-    const title = typeof item?.title === 'string' ? item.title.trim() : '';
+    const title = typeof item?.title === 'string' ? catalogText(item.title).trim() : '';
     if (!id || !title) return null;
     const artists = (Array.isArray(item?.artists) ? item.artists : [])
         .map(mapTidalArtist)
@@ -651,7 +677,7 @@ function mapTidalAlbum(item: any): Album | null {
 
 function mapTidalPlaylist(item: any): Playlist | null {
     const id = typeof item?.uuid === 'string' ? item.uuid : (typeof item?.id === 'string' ? item.id : '');
-    const title = typeof item?.title === 'string' ? item.title.trim() : '';
+    const title = typeof item?.title === 'string' ? catalogText(item.title).trim() : '';
     if (!id || !title) return null;
     const creatorName = typeof item?.creator?.name === 'string'
         ? item.creator.name
@@ -662,8 +688,8 @@ function mapTidalPlaylist(item: any): Playlist | null {
         cover: item.squareImage || item.image || item.customImageUrl || '',
         numberOfTracks: Number(item.numberOfTracks) || 0,
         duration: Number(item.duration) || 0,
-        description: typeof item.description === 'string' ? item.description : undefined,
-        creatorName,
+        description: typeof item.description === 'string' ? catalogText(item.description) : undefined,
+        creatorName: creatorName && catalogText(creatorName),
         updatedAt: typeof item.lastUpdated === 'string' ? item.lastUpdated : undefined,
     };
 }
@@ -689,7 +715,37 @@ async function searchTidalSection(parameter: 'a' | 'al' | 'p', key: 'artists' | 
 /** Main artists from a Qobuz item ("Name, MainArtist, ... - Name2, MainArtist"), else its performer. */
 function qobuzArtists(item: any): string {
     const main = String(item?.performers || '').split(' - ').map(p => p.split(', ')).filter(p => p.includes('MainArtist')).map(p => p[0]);
-    return main.length ? main.join(', ') : String(item?.performer?.name || item?.artist || '');
+    return main.length ? main.join(', ') : String(item?.performer?.name || item?.artist?.name || item?.artist || '');
+}
+
+function mapQobuzTrack(item: any): Track | null {
+    return item?.id && item?.title ? {
+        id: Number(item.id) || stableNumericId(`qobuz:${item.id}`),
+        providerId: String(item.id),
+        title: catalogText(String(item.version ? `${item.title} (${item.version})` : item.title)),
+        duration: Number(item.duration) || 0,
+        artist: { id: 0, name: catalogText(qobuzArtists(item)) },
+        album: { id: 0, title: catalogText(String(item.album?.title || item.album || '')), cover: String(item.album?.image?.large || item.artworkURL || '') },
+        isrc: item.isrc ? String(item.isrc) : undefined,
+        source: 'qobuz',
+    } : null;
+}
+
+function mapSaavnTrack(item: any): Track | null {
+    const token = typeof item?.perma_url === 'string' ? item.perma_url.split(/[?#]/)[0].split('/').filter(Boolean).pop() : '';
+    const info = item?.more_info;
+    const artists = info?.artistMap?.primary_artists;
+    const name = (Array.isArray(artists) && artists.map(artist => artist?.name).filter(Boolean).join(', '))
+        || info?.primary_artists || item?.subtitle;
+    if (!token || !item.title || !name || !(Number(info?.duration) > 0)) return null;
+    return {
+        // Keep the local queue id out of the numeric catalogue id range.
+        id: 0x100000000 + stableNumericId(`saavn:${token}`),
+        source: 'jiosaavn', providerId: token,
+        title: catalogText(String(item.title)), duration: Number(info.duration),
+        artist: { id: 0, name: catalogText(String(name)) },
+        album: { id: 0, title: catalogText(String(info.album || '')), cover: String(item.image || '') },
+    };
 }
 
 const QOBUZ_QUALITY: Record<string, string> = {
@@ -856,6 +912,35 @@ export const API = {
         trackSearchRequests.set(cacheKey, request);
         try { return await request; }
         finally { trackSearchRequests.delete(cacheKey); }
+    },
+
+    async searchQobuz(query: string): Promise<Track[]> {
+        if (!HIFI_API_URL) return [];
+        const response = await hifiFetch(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=25`, 5000);
+        if (!response.ok) return [];
+        return sectionItems(await response.json(), 'tracks').map(mapQobuzTrack).filter((item): item is Track => !!item);
+    },
+
+    async searchSaavn(query: string): Promise<Track[]> {
+        const json = objectRecord(await catalogRequest(`${SAAVN_SEARCH_URL}${encodeURIComponent(query)}`));
+        return Array.isArray(json.results) ? json.results.map(mapSaavnTrack).filter((item): item is Track => !!item) : [];
+    },
+
+    /** Search each mirror independently so a stalled host can't hide the other one's results. */
+    async searchTidalHost(query: string, key: keyof CatalogSearchResult, host: 'hifi' | 'monochrome'): Promise<Partial<CatalogSearchResult>> {
+        const base = host === 'hifi' ? HIFI_API_URL : MONOCHROME_URL;
+        if (!base) return {};
+        const parameter = { tracks: 's', artists: 'a', albums: 'al', playlists: 'p' }[key];
+        const response = await tidalCatalogFetch(base, `/search/?${parameter}=${encodeURIComponent(query)}`, 5000);
+        if (!response.ok) return {};
+        const json = await response.json();
+        const items: any[] = Array.isArray(json?.data?.items) ? json.data.items : sectionItems(json, key);
+        switch (key) {
+            case 'tracks': return { tracks: items.filter(item => item?.id && item.title).map(mapTidalItem) };
+            case 'artists': return { artists: items.map(mapTidalArtist).filter((item): item is Artist => !!item) };
+            case 'albums': return { albums: items.map(mapTidalAlbum).filter((item): item is Album => !!item) };
+            case 'playlists': return { playlists: items.map(mapTidalPlaylist).filter((item): item is Playlist => !!item) };
+        }
     },
 
     async searchRhythmax(query: string): Promise<Track[]> {
@@ -1063,7 +1148,7 @@ export const API = {
 
     async getTrackStreamData(track: Track | number, quality: string = 'LOSSLESS'): Promise<StreamData> {
         await loadAppSettings();
-        const trackId = typeof track === 'number' ? track : track.id;
+        let trackId = typeof track === 'number' ? track : track.id;
 
         // The stream server (Qobuz addon API): a direct FLAC/MP3 file per track.
         if (typeof track !== 'number' && track.source === 'qobuz' && HIFI_API_URL) {
@@ -1103,6 +1188,18 @@ export const API = {
             if (copy) {
                 try { return await API.getTrackStreamData(copy, quality); } catch { /* fall through to the catalogue hosts */ }
             }
+        }
+
+        // A Saavn queue id must never be sent to Tidal. Only a matching
+        // recording can supply that id. The player tries YouTube on a miss,
+        // then getFreeFallbackStream uses the original Saavn detail token.
+        const saavn = typeof track !== 'number' && track.source === 'jiosaavn';
+        if (saavn) {
+            const wanted = { title: track.title, artist: track.artist.name, duration: track.duration };
+            const copies = await API.search(`${wanted.title} ${wanted.artist.split(',')[0]}`);
+            const tidal = bestRecording(wanted, copies.filter(item => item.source === 'tidal'));
+            if (!tidal) throw new Error('No matching Tidal recording');
+            trackId = tidal.id;
         }
 
         // Primary: rhythmax — Tidal HI_RES FLAC by the same Tidal track id, with
@@ -1191,6 +1288,7 @@ export const API = {
         // Sources are tried in the order chosen in Settings → Sources; one left
         // out is skipped. JioSaavn and Audius need the track's title and artist.
         for (const source of appSettings().sourceOrder) {
+            if (saavn && source !== 'TIDAL') continue;
             const found = source === 'TIDAL' ? await viaTidal()
                 : typeof track === 'number' ? null
                 : source === 'JIOSAAVN' ? await resolveViaSaavn(track, requested)
@@ -1218,20 +1316,10 @@ export const API = {
     /** The match, null when the server says there is none, undefined when it didn't answer. */
     async resolveQobuzOnce(source: { title: string; artist: string; durationSec?: number; album?: string }, timeoutMs: number): Promise<Track | null | undefined> {
         if (!HIFI_API_URL || !source.title) return null;
-        const toTrack = (item: any): Track | null => item?.id && item?.title ? {
-            id: Number(item.id) || stableNumericId(`qobuz:${item.id}`),
-            providerId: String(item.id),
-            title: String(item.version ? `${item.title} (${item.version})` : item.title),
-            duration: Number(item.duration) || 0,
-            artist: { id: 0, name: qobuzArtists(item) },
-            album: { id: 0, title: String(item.album?.title || item.album || ''), cover: String(item.album?.image?.large || item.artworkURL || '') },
-            isrc: item.isrc ? String(item.isrc) : undefined,
-            source: 'qobuz',
-        } : null;
         try {
             const query = `${source.title.replace(/\s*\([^)]*\)/g, '')} ${source.artist.split(',')[0]}`.trim();
             const res = await hifiFetch(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=15`, timeoutMs, timeoutMs >= 20000);
-            const found: Track[] = res.ok ? ((objectRecord(await res.json()).tracks as any)?.items as any[] ?? []).map(toTrack).filter((t: Track | null): t is Track => Boolean(t)) : [];
+            const found = res.ok ? sectionItems(await res.json(), 'tracks').map(mapQobuzTrack).filter((t): t is Track => !!t) : [];
             const best = bestRecording({ title: source.title, artist: source.artist, duration: source.durationSec, album: source.album }, found)
                 ?? found.find(t => looseSameRecording({ title: source.title, artist: source.artist, duration: source.durationSec }, t, 3));
             if (best) return best;
@@ -1239,7 +1327,7 @@ export const API = {
             if (source.durationSec) params.set('durationMs', String(Math.round(source.durationSec * 1000)));
             const r = await hifiFetch(`${HIFI_API_URL}/resolve?${params}`, timeoutMs, timeoutMs >= 20000);
             if (!r.ok) return null;
-            const item = toTrack(objectRecord(await r.json()).item);
+            const item = mapQobuzTrack(objectRecord(await r.json()).item);
             return item && looseSameRecording({ title: source.title, artist: source.artist, duration: source.durationSec }, item, 6) ? item : null;
         } catch {
             return undefined;

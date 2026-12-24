@@ -3,7 +3,7 @@ import { appSettings, loadAppSettings, subscribeAppSettings } from '../store/app
 import { scrobbleIfHeard, sendNowPlaying } from '../services/listenbrainz';
 import { playbackClock } from '../services/playbackClock';
 import React, { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
-import { DeviceEventEmitter, NativeModules, StyleSheet } from 'react-native';
+import { AppState, DeviceEventEmitter, NativeModules, StyleSheet } from 'react-native';
 import Video, { VideoRef } from 'react-native-video';
 import RNFS from 'react-native-fs';
 import { API, getTidalProxyDashManifest, StreamData } from '../api';
@@ -54,6 +54,14 @@ const MAX_UNPLAYABLE_SKIPS = 4;
 /** Shown by PlayerNotices with the app's own dialog (this provider sits outside it). */
 function notice(title: string, message: string, icon: string) {
     DeviceEventEmitter.emit('GroovixPlayerNotice', { title, message, icon });
+}
+
+// Request Android's foreground service in the play handler, before even a
+// catalogue match. Older APKs only have the untitled keep-alive method.
+function protectPlayback(track: Track) {
+    const native = NativeModules.ApkInstaller;
+    if (native?.beginPlayback) native.beginPlayback(track.title);
+    else native?.startKeepAlive?.();
 }
 /** Fresh-stream retries for a song that fails after it has started playing. */
 const MAX_MIDSONG_RETRIES = 2;
@@ -210,6 +218,50 @@ const PlayerSummaryContext = createContext<PlayerSummaryContextType>({
 // large lists such as Home from re-rendering every time the audio clock advances.
 export const usePlayerSummary = () => useContext(PlayerSummaryContext);
 
+// The Android Activity owns navigation. A second, application-context surface
+// in the same JS runtime owns the one PlayerProvider, including its queue and
+// Video ref. Reopening only subscribes to the existing contexts.
+type Snapshot = { session: number; player: PlayerContextType; summary: PlayerSummaryContextType };
+let snapshot: Snapshot | null = null;
+const subscribers = new Set<() => void>();
+function subscribePlayer(listener: () => void) {
+    subscribers.add(listener);
+    return () => { subscribers.delete(listener); };
+}
+function PublishPlayer({ session }: { session: number }) {
+    const player = usePlayer();
+    const summary = usePlayerSummary();
+    React.useLayoutEffect(() => {
+        snapshot = { session, player, summary };
+        subscribers.forEach(listener => listener());
+    }, [session, player, summary]);
+    React.useLayoutEffect(() => () => {
+        if (snapshot?.session === session) snapshot = null;
+    }, [session]);
+    return null;
+}
+
+export function PlaybackSurface({ session }: { session: number }) {
+    return <PlayerProvider><PublishPlayer session={session} /></PlayerProvider>;
+}
+
+function PlayerSubscription({ children }: { children: React.ReactNode }) {
+    const [session, setSession] = useState<number>();
+    const state = React.useSyncExternalStore(subscribePlayer, () => snapshot);
+    useEffect(() => {
+        NativeModules.ApkInstaller.ensurePlayerSurface().then(setSession);
+    }, []);
+    if (!state || state.session !== session) return null;
+    return (
+        <PlayerSummaryContext.Provider value={state.summary}>
+            <PlayerContext.Provider value={state.player}>{children}</PlayerContext.Provider>
+        </PlayerSummaryContext.Provider>
+    );
+}
+
+// iOS and older native builds still mount the provider in the normal tree.
+export const AppPlayerProvider = NativeModules.ApkInstaller?.ensurePlayerSurface ? PlayerSubscription : PlayerProvider;
+
 export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const videoRef = useRef<VideoRef>(null);
     const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
@@ -280,9 +332,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // ignored and leave a spinner forever, so it gets a fragment: a different
     // URI to the player, the same request to the network or the file system.
     const heldUrlRef = useRef<string | null>(null);
+    const lastUrlRef = useRef<string | null>(null);
+    const playerGenerationRef = useRef(0);
     const streamGenRef = useRef(0);
     const manifestSeqRef = useRef(0);
-    const freshUrl = (url: string) => (url === heldUrlRef.current || url.split('#')[0] === heldUrlRef.current?.split('#')[0])
+    const freshUrl = (url: string) => (url.split('#')[0] === lastUrlRef.current?.split('#')[0])
         ? `${url.split('#')[0]}#g=${++streamGenRef.current}` : url;
     const lucidaRetriesRef = useRef(0);
     const previewRecoveryAttemptedRef = useRef(false);
@@ -382,8 +436,43 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // The song the listener tapped themselves: if it can't play, say so rather
     // than quietly playing a different song in its place.
     const pickedTrackIdRef = useRef<number | null>(null);
+    // A timeout can be delivered after AppState has already returned to active.
+    // Remember the interruption across matching, provider fallbacks and onLoad.
+    const loadingRef = useRef<{ backgrounded: boolean; retried: boolean } | null>(null);
+    const retryLoadRef = useRef<(track: Track) => void>(() => {});
+    useEffect(() => {
+        const sub = AppState.addEventListener('change', state => {
+            if (state !== 'active' && loadingRef.current) loadingRef.current.backgrounded = true;
+        });
+        return () => sub.remove();
+    }, []);
+
+    const stopPlayback = useCallback(() => {
+        desiredPlayingRef.current = false;
+        // A rapid Stop/Play can be batched into one render. Never reuse the
+        // native view that was synchronously released by the terminal stop.
+        playerGenerationRef.current += 1;
+        heldUrlRef.current = null;
+        loadingRef.current = null;
+        sourceLoadedRef.current = false;
+        streamReloadingRef.current = false;
+        if (streamReloadGuardTimerRef.current) clearTimeout(streamReloadGuardTimerRef.current);
+        if (seekGuardTimerRef.current) clearTimeout(seekGuardTimerRef.current);
+        setStreamUrl(null);
+        setIsBuffering(false);
+        setIsPlaying(false);
+        NativeModules.ApkInstaller?.stopKeepAlive?.();
+    }, []);
+
     const skipUnplayable = useCallback(() => {
+        if (!desiredPlayingRef.current) return false;
         const current = currentTrackRef.current;
+        const load = loadingRef.current;
+        if (current && load && !load.retried && (load.backgrounded || AppState?.currentState === 'background')) {
+            load.retried = true;
+            retryLoadRef.current(current);
+            return true;
+        }
         if (current && pickedTrackIdRef.current === current.id) {
             pickedTrackIdRef.current = null;
             const session = playSessionRef.current;
@@ -508,10 +597,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             streamReloadingRef.current = false;
             if (streamReloadGuardTimerRef.current) clearTimeout(streamReloadGuardTimerRef.current);
             if (skipUnplayable()) return;
-            desiredPlayingRef.current = false;
-            setIsPlaying(false);
+            stopPlayback();
         }
-    }, [stopLucidaPoll, skipUnplayable]);
+    }, [stopLucidaPoll, skipUnplayable, stopPlayback]);
 
     const fetchStream = useCallback(async (track: Track, q: StreamQuality) => {
         const requestId = ++streamRequestIdRef.current;
@@ -584,11 +672,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 streamReloadingRef.current = false;
                 if (streamReloadGuardTimerRef.current) clearTimeout(streamReloadGuardTimerRef.current);
                 if (skipUnplayable()) return;
-                desiredPlayingRef.current = false;
-                setIsPlaying(false);
+                stopPlayback();
             }
         }
-    }, [fallbackToDefaultSource, stopLucidaPoll, skipUnplayable, takePrepared]);
+    }, [fallbackToDefaultSource, stopLucidaPoll, skipUnplayable, takePrepared, stopPlayback]);
 
     // Core "start playing this track". recordHistory=false when we're navigating *into*
     // history (previous button) or replaying (repeat-one), so we don't re-push and loop.
@@ -598,9 +685,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     // While a YouTube song is being matched, the song that was playing before it.
     const resolvingFromRef = useRef<Track | null | undefined>(undefined);
-    const startTrackRef = useRef<(track: Track, startAt?: number, recordHistory?: boolean, matched?: boolean) => void>(() => {});
+    const startTrackRef = useRef<(track: Track, startAt?: number, recordHistory?: boolean, matched?: boolean, retry?: boolean) => void>(() => {});
 
-    const startTrack = useCallback((track: Track, startAt: number = 0, recordHistory: boolean = true, matched: boolean = false) => {
+    const startTrack = useCallback((track: Track, startAt: number = 0, recordHistory: boolean = true, matched = false, retry = false) => {
+        if (!matched && !retry) {
+            protectPlayback(track);
+            loadingRef.current = { backgrounded: AppState?.currentState === 'background', retried: false };
+        }
         endedRef.current = false;
         if (!matched) carriedRef.current = null;
         clearRadioRequest();
@@ -637,10 +728,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 // flicker to the catalogue's wording; only the audio source changes.
                 const shown = real ? { ...real, title: track.title, artist: track.artist, coverUrl: track.coverUrl, album: { ...real.album, cover: track.album?.cover || real.album?.cover } } : { ...track };
                 if (pickedTrackIdRef.current === track.id) pickedTrackIdRef.current = shown.id;
-                const shouldPlay = desiredPlayingRef.current;
-                startTrackRef.current(shown, pendingSeekRef.current ?? startAt, recordHistory, true);
-                desiredPlayingRef.current = shouldPlay;
-                setIsPlaying(shouldPlay);
+                if (!desiredPlayingRef.current) {
+                    currentTrackRef.current = shown;
+                    resolvingFromRef.current = undefined;
+                    setCurrentTrack(shown);
+                    return;
+                }
+                startTrackRef.current(shown, pendingSeekRef.current ?? startAt, recordHistory, true, retry);
             });
             return;
         }
@@ -649,12 +743,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         const outgoing = resolvingFromRef.current !== undefined ? resolvingFromRef.current : currentTrackRef.current;
         resolvingFromRef.current = undefined;
         // Replay's log: what was actually heard of the outgoing track.
-        if (outgoing) {
+        if (outgoing && !retry) {
             recordListening(outgoing, listenStartedAtRef.current, listenedMsRef.current).catch(() => undefined);
             scrobbleIfHeard(appSettings().listenBrainzToken, outgoing, listenStartedAtRef.current, listenedMsRef.current);
         }
         trackIds(track).forEach(id => sessionSeenRef.current.add(id));
-        sendNowPlaying(appSettings().listenBrainzToken, track);
+        if (!retry) sendNowPlaying(appSettings().listenBrainzToken, track);
         listenStartedAtRef.current = Date.now();
         listenedMsRef.current = 0;
         lastProgressRef.current = startAt;
@@ -663,7 +757,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             setHistory(historyRef.current);
         }
         rememberPlayed(track);
-        recordPlayedTrack(track).catch(() => undefined);
+        if (!retry) recordPlayedTrack(track).catch(() => undefined);
         setNotificationArtworkUri(undefined);
         setCurrentTrack(track);
         desiredPlayingRef.current = true;
@@ -683,6 +777,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
     }, [clearRadioRequest, fetchStream, fallbackToDefaultSource, rememberPlayed, takePrepared]);
     startTrackRef.current = startTrack;
+    retryLoadRef.current = track => {
+        prefetchRef.current = null;
+        pendingSeekRef.current = currentTimeRef.current || null;
+        previewRecoveryAttemptedRef.current = false;
+        if (isYouTubeOnly(track)) startTrack(track, currentTimeRef.current, false, false, true);
+        else void fetchStream(track, qualityRef.current);
+    };
 
     const playTrack = useCallback((track: Track, startAt: number = 0) => {
         pickedTrackIdRef.current = track.id;
@@ -709,8 +810,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const togglePlayPause = useCallback(() => {
         const next = !desiredPlayingRef.current;
-        if (next && endedRef.current && currentTrackRef.current) {
-            startTrack(currentTrackRef.current, 0, false);
+        if (!next) advanceTokenRef.current += 1;
+        const track = currentTrackRef.current;
+        if (next && !track) return;
+        if (next && track && (endedRef.current || !sourceLoadedRef.current)) {
+            pickedTrackIdRef.current = track.id;
+            startTrack(track, endedRef.current ? 0 : currentTimeRef.current, false);
+            return;
+        }
+        if (next && track) protectPlayback(track);
+        if (!next && !sourceLoadedRef.current) {
+            streamRequestIdRef.current += 1;
+            videoRef.current?.pause();
+            stopPlayback();
             return;
         }
         desiredPlayingRef.current = next;
@@ -722,9 +834,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             if (sourceLoadedRef.current) videoRef.current?.resume();
         } else {
             videoRef.current?.pause();
+            const native = NativeModules.ApkInstaller;
+            if (native?.pauseKeepAlive) native.pauseKeepAlive();
+            else native?.stopKeepAlive?.();
         }
         setIsPlaying(next);
-    }, [startTrack]);
+    }, [startTrack, stopPlayback]);
 
     const seek = useCallback((time: number, activeDuration = duration) => {
         if (!currentTrackRef.current || !Number.isFinite(time)) return;
@@ -767,7 +882,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }));
         // Fixed-quality sources keep their current audio. A match still in
         // progress will pick up the preference when it loads.
-        if (track?.localPath || track?.source === 'audius' || resolvingFromRef.current !== undefined) return;
+        if (!desiredPlayingRef.current || track?.localPath || track?.source === 'audius' || resolvingFromRef.current !== undefined) return;
         pendingSeekRef.current = currentTimeRef.current;
         if (track) fetchStream(track, q);
     }, [fetchStream]);
@@ -784,6 +899,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         // Only steady forward ticks count as listening; seeks and stalls do not.
         const delta = data.currentTime - lastProgressRef.current;
+        if (delta > 0 && desiredPlayingRef.current) loadingRef.current = null;
         if (delta > 0 && delta <= 2.5) listenedMsRef.current += delta * 1000;
         lastProgressRef.current = data.currentTime;
         playbackClock.set(data.currentTime);
@@ -793,7 +909,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }, []);
 
     const onLoad = useCallback((data: any) => {
-        if (!streamUrl) return;
+        if (!streamUrl || !desiredPlayingRef.current) return;
         sourceLoadedRef.current = true;
         unplayableSkipsRef.current = 0;
         endedRef.current = false;
@@ -876,7 +992,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const onVideoError = useCallback(async (e: any) => {
         console.log('Audio error:', JSON.stringify(e));
         // While the next song resolves the old stream is only held; its errors don't count.
-        if (!streamUrl) return;
+        if (!streamUrl || !desiredPlayingRef.current || endedRef.current || streamUrl !== heldUrlRef.current) return;
         sourceLoadedRef.current = false;
         // A song that was already playing is never skipped for an error (its URL
         // most likely expired): fetch a fresh stream and resume where it was.
@@ -943,9 +1059,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         setIsBuffering(false);
         streamReloadingRef.current = false;
         if (skipUnplayable()) return;
-        desiredPlayingRef.current = false;
-        setIsPlaying(false);
-    }, [fallbackToDefaultSource, fetchStream, streamUrl, skipUnplayable]);
+        stopPlayback();
+    }, [fallbackToDefaultSource, fetchStream, streamUrl, skipUnplayable, stopPlayback]);
 
     // A dropped connection gives no error: React Native's network client has no
     // timeouts, so the player would wait on it for ever. Treat it as a failure.
@@ -1058,8 +1173,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // AutoPlay off: after your own queue, repeat-all or stop.
         if (!appSettings().autoplay) {
             if (repeatModeRef.current === 'all' && cur) { startTrack(cur, 0, false); return; }
-            desiredPlayingRef.current = false;
-            setIsPlaying(false);
+            stopPlayback();
             return;
         }
 
@@ -1082,16 +1196,11 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         if (next) { startTrack(next, 0, true); return; }
 
         if (repeatModeRef.current === 'all' && cur) { startTrack(cur, 0, false); return; }
-        desiredPlayingRef.current = false;
-        setIsPlaying(false);
+        stopPlayback();
         } catch {
-            if (!stale()) {
-                desiredPlayingRef.current = false;
-                setIsPlaying(false);
-                setIsBuffering(false);
-            }
+            if (!stale()) stopPlayback();
         }
-    }, [startTrack, syncQueue, syncUpNext, loadMoreUpNext]);
+    }, [startTrack, syncQueue, syncUpNext, loadMoreUpNext, stopPlayback]);
 
     const playNext = useCallback((track?: Track) => {
         // Manual skip shouldn't hand control to the jam owner — that's only for natural
@@ -1191,23 +1300,37 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     };
     useEffect(() => { prefetchNextRef.current(PREFETCH_TTL_MS); }, [nextTrack, requestedQuality, activePlaySession]);
 
-    // Keep JS running in the background while music is wanted (see ApkInstaller.startKeepAlive).
-    useEffect(() => {
-        const native = NativeModules.ApkInstaller;
-        if (isPlaying || desiredPlayingRef.current) native?.startKeepAlive?.();
-        else native?.stopKeepAlive?.();
-    }, [isPlaying, streamUrl]);
-
     // Next / Previous from the notification, lock screen, headphones or car.
-    const remoteRef = useRef({ next: () => playNext(), previous: () => playPrevious() });
-    remoteRef.current = { next: () => playNext(), previous: () => playPrevious() };
+    const remoteRef = useRef({ next: () => playNext(), previous: playPrevious, toggle: togglePlayPause });
+    remoteRef.current = { next: () => playNext(), previous: playPrevious, toggle: togglePlayPause };
     useEffect(() => {
         const sub = DeviceEventEmitter.addListener('GroovixRemoteControl', (action: string) => {
             if (action === 'next') remoteRef.current.next();
             else if (action === 'previous') remoteRef.current.previous();
+            // Explicit session commands and permanent focus loss must win even
+            // during a seek, a stream handoff or the stale-callback guard.
+            else if (action === 'pause' && desiredPlayingRef.current) remoteRef.current.toggle();
+            else if (action === 'play' && !desiredPlayingRef.current) remoteRef.current.toggle();
+            else if (action === 'stop') {
+                playSessionRef.current += 1;
+                streamRequestIdRef.current += 1;
+                advanceTokenRef.current += 1;
+                endedRef.current = true;
+                stopPlayback();
+            }
         });
-        return () => sub.remove();
-    }, []);
+        return () => {
+            sub.remove();
+            // Only the playback surface unmounts here. Invalidate pending
+            // matches, retries and advances before a fresh session can start.
+            playSessionRef.current += 1;
+            streamRequestIdRef.current += 1;
+            advanceTokenRef.current += 1;
+            if (seekGuardTimerRef.current) clearTimeout(seekGuardTimerRef.current);
+            if (streamReloadGuardTimerRef.current) clearTimeout(streamReloadGuardTimerRef.current);
+            stopLucidaPoll();
+        };
+    }, [stopLucidaPoll, stopPlayback]);
 
     const addToQueue = useCallback((track: Track) => {
         syncQueue([...queueRef.current, track]);
@@ -1268,7 +1391,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // One end per song. A second "ended" from the old stream (sent while the
         // next song loads, or while the old stream is only held) must not skip
         // the song that just started; neither must one in its first seconds.
-        if (endedRef.current || !streamUrl || !sourceLoadedRef.current) return;
+        if (endedRef.current || !streamUrl || !sourceLoadedRef.current || !desiredPlayingRef.current) return;
         // A stale end from the old stream arrives in the new song's first seconds,
         // while it is still near its start; a seek to the end is a real end.
         const nearEnd = duration > 0 && currentTimeRef.current >= duration - 3;
@@ -1283,15 +1406,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             try {
                 if (onTrackEndRef.current()) {
                     if (session === playSessionRef.current) {
-                        desiredPlayingRef.current = false;
-                        setIsPlaying(false);
+                        stopPlayback();
                     }
                     return;
                 }
             } catch { /* fall through */ }
         }
         advanceToNextTrack();
-    }, [advanceToNextTrack, streamUrl, duration]);
+    }, [advanceToNextTrack, streamUrl, duration, stopPlayback]);
 
     // Metadata for the OS media session — drives the lock screen, notification-bar
     // controls, and iOS Control Center / Dynamic Island Now Playing card. imageUri must
@@ -1324,7 +1446,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // media session and its foreground service survive the switch. Without it
     // Android drops the app's media status and, in the background, the next
     // song never starts.
-    if (streamUrl) heldUrlRef.current = streamUrl;
+    if (streamUrl) lastUrlRef.current = heldUrlRef.current = streamUrl;
     const playerUrl = streamUrl ?? heldUrlRef.current;
     // The native player does not need a new source object on every progress tick.
     const videoSource = useMemo(() => playerUrl ? {
@@ -1349,6 +1471,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 {children}
                 {videoSource && (
                     <Video
+                    key={playerGenerationRef.current}
                     ref={videoRef}
                     // A remote .mpd is DASH — tell the player explicitly, because
                     // it does not reliably infer DASH from the URL alone (the
@@ -1385,8 +1508,12 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                         const contradictsReload = streamReloadingRef.current
                             && playing !== desiredPlayingRef.current;
                         if (contradictsRecentTap || contradictsSeek || contradictsReload) return;
-                        desiredPlayingRef.current = playing;
-                        setIsPlaying(playing);
+                        // Android delivers explicit transport commands through
+                        // GroovixRemoteControl. A late decoder callback must
+                        // never restart a cancelled request or stop a new one.
+                        if (!NativeModules.ApkInstaller?.beginPlayback && playing !== desiredPlayingRef.current) {
+                            togglePlayPause();
+                        }
                     }}
                     playInBackground
                     style={styles.hidden}

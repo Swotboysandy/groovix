@@ -3,6 +3,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NativeModules, Platform } from 'react-native';
 import { googleAccessToken } from './youtubeAccount';
 
+/** Longest the app's start waits for Google; without its answer the check goes ahead. */
+const GOOGLE_WAIT_MS = 2000;
 const DEVICE_ID_KEY = 'groovix:device-access-id';
 
 type NativeDeviceModule = {
@@ -68,7 +70,10 @@ export async function checkDeviceAccess(): Promise<DeviceAccessResult> {
     const deviceId = await getStableDeviceId();
     // No approval servers configured (a source build): no gate.
     if (ACCESS_HOSTS.length === 0) return { status: 'approved', deviceId };
-    const googleToken = await googleAccessToken();
+    const googleToken = await Promise.race([
+        googleAccessToken(),
+        new Promise<null>(resolve => setTimeout(() => resolve(null), GOOGLE_WAIT_MS)),
+    ]);
     for (const host of ACCESS_HOSTS) {
         const result = await requestAccess(host, deviceId, googleToken);
         if (result) return result;

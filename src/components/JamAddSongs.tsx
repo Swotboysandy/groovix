@@ -6,7 +6,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { API } from '../api';
 import { useTheme } from '../context/ThemeContext';
 import { haptic } from '../services/haptics';
-import { searchWithPlaybackFallback } from '../services/search';
+import { appendSearchRows, searchWithPlaybackFallback, type SearchPage } from '../services/search';
 import { musicBrowse, searchSuggestions, trackIds, youtubeTrack } from '../services/ytmusic';
 import { getListeningProfile } from '../store/listeningProfile';
 import { ACCENT_RED, GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, SUCCESS, type GXColors } from '../theme/groovix';
@@ -41,7 +41,7 @@ function uniqueSongs(tracks: Track[]): Track[] {
 
 async function songsIn(item: Collection): Promise<Track[]> {
     if (item.ytBrowseId) return (await musicBrowse(item.ytBrowseId)).songs.map(youtubeTrack);
-    if ('name' in item) return (await searchWithPlaybackFallback(item.name, 'songs')).tracks;
+    if ('name' in item) return (await API.getArtist(item.id)).topTracks;
     return (typeof item.id === 'string' ? await API.getPlaylist(item.id) : await API.getAlbum(item.id)).tracks;
 }
 
@@ -109,18 +109,27 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
         setLoading(true);
         const timer = setTimeout(async () => {
             try {
-                const page = await searchWithPlaybackFallback(text, tab);
-                if (id !== request.current) return;
-                shownTab.current = tab;
-                setItems(tab === 'songs' ? page.tracks : page[tab]);
-                setMore(page.provider === 'youtube' ? page.continuation : null);
+                let shown: SearchPage | undefined;
+                const show = (page: SearchPage) => {
+                    if (id !== request.current || shown === page) return;
+                    shownTab.current = tab;
+                    const key = tab === 'songs' ? 'tracks' : tab;
+                    const last = shown?.provider === 'playback' && page.provider === 'youtube' ? undefined : shown;
+                    const before = last?.[key];
+                    const rows = page[key];
+                    setItems(current => !before || current === before ? rows : appendSearchRows(current, rows.slice(before.length)));
+                    if (!last?.continuation) setMore(page.continuation);
+                    setLoading(false);
+                    shown = page;
+                };
+                show(await searchWithPlaybackFallback(text, tab, undefined, show));
             } catch {
                 if (id === request.current) { setItems([]); setFailed(true); }
             } finally {
                 if (id === request.current) setLoading(false);
             }
         }, 300);
-        return () => clearTimeout(timer);
+        return () => { clearTimeout(timer); request.current += 1; };
     }, [visible, text, tab, attempt]);
 
     useEffect(() => {
@@ -143,10 +152,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
         try {
             const page = await searchWithPlaybackFallback(text, tab, more);
             if (id !== request.current) return;
-            setItems(previous => {
-                const seen = new Set(previous.map(item => item.id));
-                return [...previous, ...(tab === 'songs' ? page.tracks : page[tab]).filter(item => !seen.has(item.id))];
-            });
+            setItems(previous => appendSearchRows(previous, tab === 'songs' ? page.tracks : page[tab]));
             setMore(page.continuation === more ? null : page.continuation);
         } catch {
             if (id === request.current) setMore(null);
@@ -170,7 +176,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
         }
     }, []);
 
-    const back = () => { request.current += 1; setOpened(null); setLoading(false); setFailed(false); };
+    const back = () => { request.current += 1; setOpened(null); setLoading(false); setFailed(false); setAttempt(value => value + 1); };
     const close = () => { request.current += 1; setQuery(''); setTab('songs'); onClose(); };
 
     const liked = useMemo(() => {

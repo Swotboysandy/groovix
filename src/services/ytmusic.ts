@@ -20,23 +20,26 @@ export type YtShelf =
     | { title: string; kind: 'songs'; items: YtSong[] }
     | { title: string; kind: 'albums'; items: YtAlbum[] };
 
-async function post(endpoint: string, body: Record<string, unknown>): Promise<any> {
+async function post(endpoint: string, body: Record<string, unknown>, videos = false): Promise<any> {
+    const base = videos ? 'https://www.youtube.com/youtubei/v1' : MUSIC_BASE;
+    const origin = videos ? 'https://www.youtube.com' : 'https://music.youtube.com';
+    const version = videos ? '2.20250101.00.00' : WEB_REMIX_VERSION;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-        const response = await fetch(`${MUSIC_BASE}/${endpoint}${endpoint.includes('?') ? '&' : '?'}prettyPrint=false`, {
+        const response = await fetch(`${base}/${endpoint}${endpoint.includes('?') ? '&' : '?'}prettyPrint=false`, {
             method: 'POST',
             signal: controller.signal,
             headers: {
                 'Content-Type': 'application/json',
-                Origin: 'https://music.youtube.com',
-                Referer: 'https://music.youtube.com/',
-                'X-YouTube-Client-Name': WEB_REMIX_CLIENT_ID,
-                'X-YouTube-Client-Version': WEB_REMIX_VERSION,
+                Origin: origin,
+                Referer: `${origin}/`,
+                'X-YouTube-Client-Name': videos ? '1' : WEB_REMIX_CLIENT_ID,
+                'X-YouTube-Client-Version': version,
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
             },
             body: JSON.stringify({
-                context: { client: { clientName: 'WEB_REMIX', clientVersion: WEB_REMIX_VERSION, hl: 'en', gl: 'IN' } },
+                context: { client: { clientName: videos ? 'WEB' : 'WEB_REMIX', clientVersion: version, hl: 'en', gl: 'IN' } },
                 ...body,
             }),
         });
@@ -298,6 +301,30 @@ export async function searchMusic(query: string, category: SearchCategory = 'all
         : { query: query.trim(), ...(SEARCH_FILTERS[category] ? { params: SEARCH_FILTERS[category] } : {}) }));
 }
 
+/** Ordinary YouTube uploads, separate from the Music client's audio-only rows. */
+export async function searchVideos(query: string): Promise<Track[]> {
+    const response = await post('search', { query: query.trim(), params: 'EgIQAQ==' }, true);
+    const sections = response?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents ?? [];
+    const tracks: Track[] = [];
+    for (const section of sections) {
+        for (const row of section.itemSectionRenderer?.contents ?? []) {
+            const video = row.videoRenderer;
+            if (!video?.videoId || video.upcomingEventData || video.isPlayable === false) continue;
+            const title = runsText(video.title) || video.title?.simpleText;
+            const artist = runsText(video.ownerText) || runsText(video.longBylineText) || runsText(video.shortBylineText);
+            const durationSec = parseDuration(video.lengthText?.simpleText ?? runsText(video.lengthText));
+            if (!title || !artist || !durationSec) continue;
+            tracks.push(youtubeTrack({ videoId: video.videoId, title, artist, durationSec, thumbnail: bestThumbnail(video.thumbnail) }));
+        }
+    }
+    return tracks;
+}
+
+export function releaseParams(item: Album | Playlist) {
+    if (item.ytBrowseId) return youtubeBrowseParams(item);
+    return typeof item.id === 'string' ? { playlistId: item.id, playlistData: item } : { albumId: item.id, albumData: item };
+}
+
 /** Keep browse identity intact: never send a YouTube hash/id to a TIDAL detail API. */
 export function youtubeBrowseParams(item: Album | Artist | Playlist): Record<string, unknown> {
     if (!item.ytBrowseId) throw new Error('Missing YouTube browse identity');
@@ -422,7 +449,7 @@ export function moodPlaylists(mood: Pick<YtMood, 'browseId' | 'params'>): Promis
 }
 
 export type MusicBrowsePage = {
-    title: string; thumbnail?: string; songs: YtSong[]; albums: Album[]; continuation: string | null; songsBrowseId?: string;
+    title: string; thumbnail?: string; credit?: string; songs: YtSong[]; albums: Album[]; continuation: string | null; songsBrowseId?: string;
 };
 
 /** Shared browse parser for albums, artist pages and playlists. */
@@ -444,6 +471,7 @@ export function parseMusicBrowse(response: any): MusicBrowsePage {
         songs: [], albums: [], continuation: null,
     };
     const artist = runsText(header?.straplineTextOne) || artistFromSubtitle(runsText(header?.subtitle));
+    if (artist && !/^\d{4}$/.test(artist)) page.credit = artist;
     const seen = new Set<string>();
     for (const section of sections) {
         const shelf = section.musicPlaylistShelfRenderer ?? section.musicShelfRenderer ?? section.musicCarouselShelfRenderer ?? section.gridRenderer;

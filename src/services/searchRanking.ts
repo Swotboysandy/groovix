@@ -9,6 +9,21 @@ export function matchesSearch(value: string, query: string): boolean {
         index === wanted.length - 1 ? candidate.startsWith(word) : candidate === word));
 }
 
+/** An exact title alone cannot identify a recording. Keep provider order
+ * within each tier, including when no provider supplies stronger evidence. */
+export function rankExtraTracks(query: string, tracks: Track[]): Track[] {
+    const requested = recordingVariant(query);
+    const rank = (track: Track) => {
+        if (recordingVariant(track.title) !== requested) return requested ? -1 : 0;
+        if (!matchesSearch(track.title, query)) return 0;
+        if ((track.popularity ?? 0) >= 50) return 2;
+        // Tidal lists credits separately. Qobuz and Saavn join them.
+        return (track.artists?.length ?? 0) > 1 || /, | & /.test(track.artist.name) ? 1 : 0;
+    };
+    return tracks.map(track => ({ track, rank: rank(track) }))
+        .sort((a, b) => b.rank - a.rank).map(row => row.track);
+}
+
 export function searchTrackScore(query: string, track: Track): number {
     const q = normalizeMusicText(query);
     if (!q) return 0;

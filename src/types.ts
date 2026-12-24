@@ -26,6 +26,7 @@ export interface Album {
 
 export interface Playlist {
     ytBrowseId?: string;
+    importedId?: string;
     id: string;
     title: string;
     cover: string;
@@ -62,7 +63,7 @@ export interface Track {
     mediaMetadata?: {
         tags?: string[];
     };
-    source?: 'tidal' | 'audius' | 'audiomack' | 'lucida' | 'qobuz';
+    source?: 'tidal' | 'audius' | 'audiomack' | 'lucida' | 'qobuz' | 'jiosaavn';
     // Which upstream the service resolved this track from. 'tidal' means it came from the
     // search fallback (Deezer mirror down) and must be prepared via the Tidal pipeline.
     provider?: 'deezer' | 'tidal' | 'audius';

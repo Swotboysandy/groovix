@@ -1,4 +1,4 @@
-import { musicBrowse, youtubeTrack, youtubeBrowseParams } from '../services/ytmusic';
+import { musicBrowse, youtubeTrack, youtubeBrowseParams, releaseParams } from '../services/ytmusic';
 // HeldContextMenu: the screen blurs behind the held item,
 // the item is lifted into view, and a rounded menu of actions sits beneath it
 // with the label on the left and the glyph on the right.
@@ -10,14 +10,20 @@ import LinearGradient from 'react-native-linear-gradient';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import MaterialCommunityIcons from 'react-native-vector-icons/MaterialCommunityIcons';
 import { API } from '../api';
-import type { Album, Track } from '../types';
+import type { Album, Playlist, Track } from '../types';
+import { useAppDialog } from '../context/DialogContext';
+import { getLikedReleases, importedSongs, isPlaylist, isReleaseLiked, toggleLikedRelease } from '../store/likedReleases';
 import { usePlayerSummary } from '../context/PlayerContext';
 import { getListeningProfile, toggleLikedTrack } from '../store/listeningProfile';
 import { getPrefs } from '../store/preferences';
 import { downloadTrackForOffline } from '../services/downloads';
 import { GX_TYPE } from '../theme/groovix';
 
-type MenuTarget = { kind: 'track'; track: Track } | { kind: 'album'; album: Album };
+type MenuTarget = { kind: 'track'; track: Track } | { kind: 'album'; album: Album; onDetail?: boolean } | { kind: 'playlist'; playlist: Playlist; onDetail?: boolean };
+
+export function releaseTarget(item: Album | Playlist, onDetail = false): MenuTarget {
+    return isPlaylist(item) ? { kind: 'playlist', playlist: item, onDetail } : { kind: 'album', album: item, onDetail };
+}
 
 const SongMenuContext = createContext<(target: MenuTarget, navigation?: any) => void>(() => {});
 
@@ -34,7 +40,8 @@ const mglyph = (name: string) => <MaterialCommunityIcons name={name} size={22} c
 export function SongMenuProvider({ children }: { children: React.ReactNode }) {
     const [target, setTarget] = useState<MenuTarget | null>(null);
     const settings = useAppSettings();
-    const [liked, setLiked] = useState(false);
+    const [liked, setLiked] = useState<boolean | null>(null);
+    const { showDialog } = useAppDialog();
     const [status, setStatus] = useState<string | null>(null);
     const lift = useRef(new Animated.Value(0)).current;
     // The opening screen's navigator, so Open album/artist stay in its stack.
@@ -58,9 +65,20 @@ export function SongMenuProvider({ children }: { children: React.ReactNode }) {
         haptic('tap');
         navRef.current = nav ?? null;
         setStatus(null);
+        setLiked(null);
         setTarget(next);
-        if (next.kind === 'track') getListeningProfile().then(profile => setLiked(profile.likedTrackIds.includes(next.track.id)));
     }, []);
+
+    const release = target?.kind === 'album' ? target.album : target?.kind === 'playlist' ? target.playlist : null;
+    useEffect(() => {
+        let active = true;
+        const read = target?.kind === 'track' ? getListeningProfile().then(profile => profile.likedTrackIds.includes(target.track.id))
+            : release ? getLikedReleases().then(profile => isReleaseLiked(profile, release)) : null;
+        read?.then(value => { if (active) setLiked(value); }).catch(() => {
+            if (active) { setTarget(null); showDialog({ title: 'Could not load likes', message: 'Please try again.' }); }
+        });
+        return () => { active = false; };
+    }, [target, release, showDialog]);
 
     useEffect(() => {
         if (!target) return;
@@ -70,11 +88,20 @@ export function SongMenuProvider({ children }: { children: React.ReactNode }) {
 
     const close = () => setTarget(null);
     const run = (action: () => void | Promise<void>, keepOpen = false) => async () => {
-        await action();
+        try { await action(); }
+        catch { close(); showDialog({ title: 'Could not complete this action', message: 'Please try again.' }); return; }
         if (!keepOpen) close();
     };
 
-    const albumTracks = async (album: Album) => album.ytBrowseId ? (await musicBrowse(album.ytBrowseId)).songs.map(youtubeTrack) : (await API.getAlbum(album.id)).tracks;
+    const releaseTracks = async (item: Album | Playlist) => {
+        const tracks = isPlaylist(item) && item.importedId ? await importedSongs(item.importedId)
+            : item.ytBrowseId ? (await musicBrowse(item.ytBrowseId)).songs.map(youtubeTrack)
+            : (isPlaylist(item) ? await API.getPlaylist(item.id) : await API.getAlbum(item.id)).tracks;
+        if (!tracks.length) throw new Error('No playable tracks');
+        return tracks;
+    };
+    const kind = target?.kind === 'playlist' ? 'playlist' : 'album';
+    const credit = release && (isPlaylist(release) ? release.creatorName : release.artist?.name);
 
     const actions: Action[] = !target ? [] : target.kind === 'track' ? [
         { label: 'Play', icon: glyph('play'), onPress: run(() => playTrack(target.track)) },
@@ -96,18 +123,20 @@ export function SongMenuProvider({ children }: { children: React.ReactNode }) {
         ...(target.track.album?.id ? [{ label: 'Open album', icon: glyph('chevron-forward'), onPress: run(() => navigation.navigate('AlbumDetail', target.track.album.ytBrowseId ? youtubeBrowseParams(target.track.album) : { albumId: target.track.album!.id, albumData: target.track.album })) }] : []),
         ...(target.track.artist?.id ? [{ label: 'Open artist', icon: glyph('person-outline'), onPress: run(() => navigation.navigate('AlbumDetail', target.track.artist.ytBrowseId ? youtubeBrowseParams(target.track.artist) : { artistId: target.track.artist.id, artistData: target.track.artist })) }] : []),
         { label: 'Share', icon: glyph('share-social-outline'), onPress: run(() => { Share.share({ message: `${target.track.title} — ${target.track.artist?.name ?? ''}` }); }) },
-    ] : [
-        { label: 'Play', icon: glyph('play'), onPress: run(async () => { const tracks = await albumTracks(target.album); if (tracks.length) playPlaylist(tracks, 0); }) },
-        { label: 'Shuffle', icon: glyph('shuffle'), onPress: run(async () => { const tracks = (await albumTracks(target.album)).sort(() => Math.random() - 0.5); if (tracks.length) playPlaylist(tracks, 0); }) },
-        { label: 'Play next', icon: mglyph('playlist-play'), onPress: run(async () => { const tracks = await albumTracks(target.album); tracks.slice().reverse().forEach(playNextInQueue); }) },
-        { label: 'Add to queue', icon: mglyph('playlist-music'), onPress: run(async () => { (await albumTracks(target.album)).forEach(addToQueue); }) },
-        { label: 'Open album', icon: glyph('chevron-forward'), onPress: run(() => navigation.navigate('AlbumDetail', target.album.ytBrowseId ? youtubeBrowseParams(target.album) : { albumId: target.album.id, albumData: target.album })) },
-        { label: 'Share', icon: glyph('share-social-outline'), onPress: run(() => { Share.share({ message: `${target.album.title} — ${target.album.artist?.name ?? ''}` }); }) },
-    ];
+    ] : release ? [
+        { label: 'Play', icon: glyph('play'), onPress: run(async () => playPlaylist(await releaseTracks(release), 0)) },
+        { label: 'Shuffle', icon: glyph('shuffle'), onPress: run(async () => playPlaylist((await releaseTracks(release)).sort(() => Math.random() - 0.5), 0)) },
+        { label: 'Play next', icon: mglyph('playlist-play'), onPress: run(async () => { (await releaseTracks(release)).reverse().forEach(playNextInQueue); }) },
+        { label: 'Add to queue', icon: mglyph('playlist-music'), onPress: run(async () => { (await releaseTracks(release)).forEach(addToQueue); }) },
+        ...(liked == null ? [] : [{ label: liked ? `Remove from liked ${kind}s` : `Like ${kind}`, icon: glyph(liked ? 'heart' : 'heart-outline'), onPress: run(async () => { await toggleLikedRelease(release); }) }]),
+        ...(target.onDetail ? [] : [{ label: `Open ${kind}`, icon: glyph('chevron-forward'), onPress: run(() => navigation.navigate('AlbumDetail', releaseParams(release))) }]),
+        { label: 'Share', icon: glyph('share-social-outline'), onPress: run(() => { Share.share({ message: [release.title, credit].filter(Boolean).join(' — ') }); }) },
+    ] : [];
 
-    const cover = target ? API.getCoverUrl(target.kind === 'track' ? target.track.album?.cover : target.album.cover, 640) : '';
-    const title = target ? (target.kind === 'track' ? target.track.title : target.album.title) : '';
-    const subtitle = target ? (target.kind === 'track' ? `Song • ${target.track.artist?.name ?? ''}` : `Album • ${target.album.artist?.name ?? ''}`) : '';
+    const cover = API.getCoverUrl(target?.kind === 'track' ? target.track.album?.cover : release?.cover, 640);
+    const title = target?.kind === 'track' ? target.track.title : release?.title;
+    const subtitle = target?.kind === 'track' ? `Song • ${target.track.artist?.name ?? ''}`
+        : [kind === 'album' ? 'Album' : 'Playlist', credit].filter(Boolean).join(' • ');
     const cardWidth = width * 0.74;
 
     return (

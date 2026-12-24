@@ -1,4 +1,4 @@
-diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java
+diff --git b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java
 new file mode 100644
 index 0000000..f2e66ca
 --- /dev/null
@@ -18,10 +18,146 @@ index 0000000..f2e66ca
 +    private AudioProcessorHooks() {}
 +}
 diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-index e16ac96..73fcfca 100644
+index e16ac96..52e5fa5 100644
 --- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/ReactExoplayerView.java
-@@ -730,8 +730,21 @@ public class ReactExoplayerView extends FrameLayout implements
+@@ -259,6 +259,15 @@ public class ReactExoplayerView extends FrameLayout implements
+ 
+     // React
+     private final ThemedReactContext themedReactContext;
++    private final boolean playbackSurface;
++    // Only the application playback surface owns this slot. A terminal stop
++    // must unbind even if Fabric sleeps before committing the Video removal.
++    private static java.lang.ref.WeakReference<ReactExoplayerView> activeAudioView;
++
++    static void releasePlaybackView() {
++        ReactExoplayerView view = activeAudioView == null ? null : activeAudioView.get();
++        if (view != null) view.cleanUpResources();
++    }
+     private final AudioManager audioManager;
+     private final AudioBecomingNoisyReceiver audioBecomingNoisyReceiver;
+     private final PictureInPictureReceiver pictureInPictureReceiver;
+@@ -325,10 +334,11 @@ public class ReactExoplayerView extends FrameLayout implements
+     public ReactExoplayerView(ThemedReactContext context, ReactExoplayerConfig config) {
+         super(context);
+         this.themedReactContext = context;
++        playbackSurface = "GroovixPlayback".equals(context.getModuleName());
+         this.eventEmitter = new VideoEventEmitter();
+         this.config = config;
+         this.bandwidthMeter = config.getBandwidthMeter();
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pictureInPictureParamsBuilder == null) {
++        if (!playbackSurface && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pictureInPictureParamsBuilder == null) {
+             this.pictureInPictureParamsBuilder = new PictureInPictureParams.Builder();
+         }
+         mainHandler = new Handler();
+@@ -366,7 +376,7 @@ public class ReactExoplayerView extends FrameLayout implements
+ 
+     @Override
+     protected void onDetachedFromWindow() {
+-        cleanupPlaybackService();
++        if (!playbackSurface) cleanupPlaybackService();
+         super.onDetachedFromWindow();
+     }
+ 
+@@ -393,14 +403,17 @@ public class ReactExoplayerView extends FrameLayout implements
+ 
+     @Override
+     public void onHostDestroy() {
+-        cleanUpResources();
++        // The application-owned audio surface outlives the Activity. Its
++        // onDropViewInstance still releases everything when the queue closes.
++        if (!playbackSurface) cleanUpResources();
+     }
+ 
+     public void cleanUpResources() {
++        if (viewHasDropped) return;
++        viewHasDropped = true;
++        if (activeAudioView != null && activeAudioView.get() == this) activeAudioView = null;
+         stopPlayback();
+         themedReactContext.removeLifecycleEventListener(this);
+-        releasePlayer();
+-        viewHasDropped = true;
+     }
+ 
+     //BandwidthMeter.EventListener implementation
+@@ -629,22 +642,26 @@ public class ReactExoplayerView extends FrameLayout implements
+     private void initializePlayer() {
+         disableCache = ReactNativeVideoManager.Companion.getInstance().shouldDisableCache(source);
+         ReactExoplayerView self = this;
+-        Activity activity = themedReactContext.getCurrentActivity();
+         // This ensures all props have been settled, to avoid async racing conditions.
+         Source runningSource = source;
+         mainRunnable = () -> {
+-            if (viewHasDropped && runningSource == source) {
++            if (viewHasDropped || !runningSource.isEquals(source)) {
+                 return;
+             }
++            if (playbackSurface && !RemoteControlHooks.playbackWanted && !RemoteControlHooks.paused) return;
+             try {
+                 if (runningSource.getUri() == null && !isDaiRequest(runningSource)) {
+                     return;
+                 }
+ 
+                 if (player == null) {
++                    if (playbackSurface) {
++                        if (activeAudioView != null && activeAudioView.get() != self) releasePlaybackView();
++                        activeAudioView = new java.lang.ref.WeakReference<>(self);
++                    }
+                     // Initialize core configuration and listeners
+                     initializePlayerCore(self);
+-                    pipListenerUnsubscribe = PictureInPictureUtil.addLifecycleEventListener(themedReactContext, this);
++                    if (!playbackSurface) pipListenerUnsubscribe = PictureInPictureUtil.addLifecycleEventListener(themedReactContext, this);
+                     PictureInPictureUtil.applyAutoEnterEnabled(themedReactContext, pictureInPictureParamsBuilder, this.enterPictureInPictureOnLeave);
+                 }
+                 if (!source.isLocalAssetFile() && !source.isAsset() && source.getBufferConfig().getCacheSize() > 0) {
+@@ -656,42 +673,10 @@ public class ReactExoplayerView extends FrameLayout implements
+                 } else {
+                     useCache = false;
+                 }
+-                if (playerNeedsSource) {
+-                    // Will force display of shutter view if needed
+-                    exoPlayerView.invalidateAspectRatio();
+-                    // DRM session manager creation must be done on a different thread to prevent crashes so we start a new thread
+-                    ExecutorService es = Executors.newSingleThreadExecutor();
+-                    es.execute(() -> {
+-                        // DRM initialization must run on a different thread
+-                        if (viewHasDropped && runningSource == source) {
+-                            return;
+-                        }
+-                        if (activity == null) {
+-                            DebugLog.e(TAG, "Failed to initialize Player!, null activity");
+-                            eventEmitter.onVideoError.invoke("Failed to initialize Player!", new Exception("Current Activity is null!"), "1001");
+-                            return;
+-                        }
+-
+-                        // Initialize handler to run on the main thread
+-                        activity.runOnUiThread(() -> {
+-                            if (viewHasDropped && runningSource == source) {
+-                                return;
+-                            }
+-                            try {
+-                                // Source initialization must run on the main thread
+-                                initializePlayerSource(runningSource);
+-                            } catch (Exception ex) {
+-                                self.playerNeedsSource = true;
+-                                DebugLog.e(TAG, "Failed to initialize Player! 1");
+-                                DebugLog.e(TAG, ex.toString());
+-                                ex.printStackTrace();
+-                                eventEmitter.onVideoError.invoke(ex.toString(), ex, "1001");
+-                            }
+-                        });
+-                    });
+-                } else if (runningSource == source) {
+-                    initializePlayerSource(runningSource);
+-                }
++                if (playerNeedsSource) exoPlayerView.invalidateAspectRatio();
++                // Already on mainHandler. No Activity (or thread per song)
++                // is needed to post the same work back to the main thread.
++                initializePlayerSource(source);
+             } catch (Exception ex) {
+                 self.playerNeedsSource = true;
+                 DebugLog.e(TAG, "Failed to initialize Player! 2");
+@@ -730,8 +715,21 @@ public class ReactExoplayerView extends FrameLayout implements
              this.bandwidthMeter = config.getBandwidthMeter();
          }
  
@@ -44,7 +180,7 @@ index e16ac96..73fcfca 100644
                          .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
                          .setEnableDecoderFallback(true)
                          .forceEnableMediaCodecAsynchronousQueueing();
-@@ -755,6 +768,8 @@ public class ReactExoplayerView extends FrameLayout implements
+@@ -755,6 +753,8 @@ public class ReactExoplayerView extends FrameLayout implements
                  .setBandwidthMeter(bandwidthMeter)
                  .setLoadControl(loadControl)
                  .setMediaSourceFactory(mediaSourceFactory)
@@ -53,12 +189,124 @@ index e16ac96..73fcfca 100644
                  .build();
          ReactNativeVideoManager.Companion.getInstance().onInstanceCreated(instanceId, player);
          refreshDebugState();
-@@ -1937,13 +1952,21 @@ public class ReactExoplayerView extends FrameLayout implements
+@@ -926,24 +926,18 @@ public class ReactExoplayerView extends FrameLayout implements
+     }
+ 
+     private void setupPlaybackService() {
+-        if (!showNotificationControls || player == null) {
++        if (!showNotificationControls || player == null || playbackServiceConnection != null) {
+             return;
+         }
+ 
+         playbackServiceConnection = new ServiceConnection() {
+             @Override
+             public void onServiceConnected(ComponentName name, IBinder service) {
++                if (this != playbackServiceConnection || player == null || viewHasDropped) return;
+                 playbackServiceBinder = (PlaybackServiceBinder) service;
+ 
+                 try {
+-                    Activity currentActivity = themedReactContext.getCurrentActivity();
+-                    if (currentActivity != null) {
+-                        playbackServiceBinder.getService().registerPlayer(player,
+-                                (Class<Activity>) currentActivity.getClass());
+-                    } else {
+-                        // Handle the case where currentActivity is null
+-                        DebugLog.w(TAG, "Could not register ExoPlayer: currentActivity is null");
+-                    }
++                    playbackServiceBinder.getService().registerPlayer(player);
+                 } catch (Exception e) {
+                     DebugLog.e(TAG, "Could not register ExoPlayer: " + e.getMessage());
+                 }
+@@ -969,11 +963,8 @@ public class ReactExoplayerView extends FrameLayout implements
+         Intent intent = new Intent(themedReactContext, VideoPlaybackService.class);
+         intent.setAction(MediaSessionService.SERVICE_INTERFACE);
+ 
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            themedReactContext.startForegroundService(intent);
+-        } else {
+-            themedReactContext.startService(intent);
+-        }
++        Context app = themedReactContext.getApplicationContext();
++        if (!playbackSurface) VideoPlaybackService.updatePlayback(app, true);
+ 
+         int flags;
+         if (Build.VERSION.SDK_INT >= 29) {
+@@ -982,7 +973,7 @@ public class ReactExoplayerView extends FrameLayout implements
+             flags = Context.BIND_AUTO_CREATE;
+         }
+ 
+-        themedReactContext.bindService(intent, playbackServiceConnection, flags);
++        if (!app.bindService(intent, playbackServiceConnection, flags)) playbackServiceConnection = null;
+     }
+ 
+     private void cleanupPlaybackService() {
+@@ -990,14 +981,18 @@ public class ReactExoplayerView extends FrameLayout implements
+             if(player != null && playbackServiceBinder != null) {
+                 playbackServiceBinder.getService().unregisterPlayer(player);
+             }
+-
+-            playbackServiceBinder = null;
+-
++        } catch (Exception e) {
++            DebugLog.w(TAG, "Could not unregister player: " + e.getMessage());
++        }
++        try {
+             if(playbackServiceConnection != null) {
+-                themedReactContext.unbindService(playbackServiceConnection);
++                themedReactContext.getApplicationContext().unbindService(playbackServiceConnection);
+             }
+         } catch(Exception e) {
+-            DebugLog.w(TAG, "Cloud not cleanup playback service");
++            DebugLog.w(TAG, "Could not clean up playback service");
++        } finally {
++            playbackServiceConnection = null;
++            playbackServiceBinder = null;
+         }
+     }
+ 
+@@ -1220,10 +1215,7 @@ public class ReactExoplayerView extends FrameLayout implements
+ 
+     private void releasePlayer() {
+         if (player != null) {
+-            if(playbackServiceBinder != null) {
+-                playbackServiceBinder.getService().unregisterPlayer(player);
+-                themedReactContext.unbindService(playbackServiceConnection);
+-            }
++            cleanupPlaybackService();
+ 
+             updateResumePosition();
+             player.release();
+@@ -1328,7 +1320,10 @@ public class ReactExoplayerView extends FrameLayout implements
+             return;
+         }
+ 
+-        if (playWhenReady) {
++        if (playbackSurface) {
++            // Media3 owns focus, including play/pause from a MediaController.
++            player.setPlayWhenReady(playWhenReady);
++        } else if (playWhenReady) {
+             this.hasAudioFocus = requestAudioFocus();
+             if (this.hasAudioFocus) {
+                 player.setPlayWhenReady(true);
+@@ -1362,7 +1357,7 @@ public class ReactExoplayerView extends FrameLayout implements
+     }
+ 
+     private void onStopPlayback() {
+-        audioManager.abandonAudioFocus(audioFocusChangeListener);
++        if (!playbackSurface) audioManager.abandonAudioFocus(audioFocusChangeListener);
+     }
+ 
+     private void updateResumePosition() {
+@@ -1937,13 +1932,25 @@ public class ReactExoplayerView extends FrameLayout implements
          eventEmitter.onVolumeChange.invoke(volume);
      }
  
 +    @Override
 +    public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
++        if (playbackSurface && !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) {
++            Runnable pause = RemoteControlHooks.onPause;
++            if (pause != null) pause.run();
++        }
 +        // Groovix: pause/play from the notification, headphones or a focus loss.
 +        eventEmitter.onVideoPlaybackStateChanged.invoke(playWhenReady, isSeeking);
 +    }
@@ -76,12 +324,36 @@ index e16ac96..73fcfca 100644
  
          if (isPlaying) {
              isSeeking = false;
-diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java
+@@ -1952,6 +1959,11 @@ public class ReactExoplayerView extends FrameLayout implements
+ 
+     @Override
+     public void onPlayerError(@NonNull PlaybackException e) {
++        // The outgoing item can fail after setSrc but before the main-thread
++        // handoff. Never send that error to the replacement's retry handler.
++        MediaItem item = player == null ? null : player.getCurrentMediaItem();
++        if (viewHasDropped || (playbackSurface && item != null && item.localConfiguration != null
++                && !item.localConfiguration.uri.equals(source.getUri()))) return;
+         String errorString = "ExoPlaybackException: " + PlaybackException.getErrorCodeName(e.errorCode);
+         String errorCode = "2" + e.errorCode;
+         switch(e.errorCode) {
+@@ -2559,7 +2571,10 @@ public class ReactExoplayerView extends FrameLayout implements
+             AudioAttributes audioAttributes = new AudioAttributes.Builder().setUsage(usage)
+                     .setContentType(contentType)
+                     .build();
+-            player.setAudioAttributes(audioAttributes, false);
++            // Transient loss suppresses audio without clearing playWhenReady.
++            // Gain only resumes a still-wanted stream. Media3 also ducks/restores.
++            player.setAudioAttributes(audioAttributes, playbackSurface && !disableFocus && output == AudioOutput.SPEAKER);
++            if (playbackSurface) return;
+             AudioManager audioManager = (AudioManager) themedReactContext.getSystemService(Context.AUDIO_SERVICE);
+             boolean isSpeakerOutput = output == AudioOutput.SPEAKER;
+             audioManager.setMode(
+diff --git b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java
 new file mode 100644
-index 0000000..1e5e74b
+index 0000000..a226bc8
 --- /dev/null
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,33 @@
 +package com.brentvatne.exoplayer;
 +
 +/**
@@ -92,30 +364,139 @@ index 0000000..1e5e74b
 +public final class RemoteControlHooks {
 +    public static volatile Runnable onNext = null;
 +    public static volatile Runnable onPrevious = null;
++    public static volatile Runnable onPause = null;
++    public static volatile Runnable onStop = null;
++    public static volatile Runnable onPlay = null;
++    public static volatile Runnable onTaskRemoved = null;
++
++    // Queue intent spans STATE_ENDED, stream resolution and transient focus loss.
++    public static volatile boolean playbackWanted;
++    public static volatile String playbackTitle;
++    public static volatile boolean paused;
++    public static volatile boolean pausedInForeground;
++
++    public static void requestStart(android.content.Context context) {
++        VideoPlaybackService.requestStart(context);
++    }
++
++    public static void setPlaybackWanted(android.content.Context context, boolean wanted) {
++        playbackWanted = wanted;
++        VideoPlaybackService.updatePlayback(context, wanted);
++        if (!wanted && !paused) ReactExoplayerView.releasePlaybackView();
++    }
 +
 +    private RemoteControlHooks() {}
 +}
 diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
-index 4760ea5..9866df8 100644
+index 4760ea5..db483b5 100644
 --- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
-@@ -13,6 +13,8 @@ import android.os.Build
+@@ -1,7 +1,6 @@
+ package com.brentvatne.exoplayer
+ 
+ import android.annotation.SuppressLint
+-import android.app.Activity
+ import android.app.Notification
+ import android.app.NotificationChannel
+ import android.app.NotificationManager
+@@ -11,8 +10,12 @@ import android.content.Intent
+ import android.os.Binder
+ import android.os.Build
  import android.os.Bundle
++import android.os.Handler
  import android.os.IBinder
++import android.os.Looper
  import androidx.core.app.NotificationCompat
 +import androidx.media3.common.ForwardingPlayer
 +import androidx.media3.common.Player
  import androidx.media3.exoplayer.ExoPlayer
  import androidx.media3.session.CommandButton
  import androidx.media3.session.MediaSession
-@@ -56,10 +58,29 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -20,7 +23,6 @@ import androidx.media3.session.MediaSessionService
+ import androidx.media3.session.MediaStyleNotificationHelper
+ import androidx.media3.session.SessionCommand
+ import com.brentvatne.common.toolbox.DebugLog
+-import com.brentvatne.react.R
+ import okhttp3.internal.immutableListOf
+ 
+ class PlaybackServiceBinder(val service: VideoPlaybackService) : Binder()
+@@ -28,7 +30,39 @@ class PlaybackServiceBinder(val service: VideoPlaybackService) : Binder()
+ class VideoPlaybackService : MediaSessionService() {
+     private var mediaSessionsList = mutableMapOf<ExoPlayer, MediaSession>()
+     private var binder = PlaybackServiceBinder(this)
+-    private var sourceActivity: Class<Activity>? = null
++    private var foreground = false
++    private var started = false
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val pauseTimeout = Runnable { demote(keepControls = true) }
++    private val openApp by lazy {
++        packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
++            launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
++            PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++        }
++    }
++
++    override fun onCreate() {
++        super.onCreate()
++        running = this
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
++                NotificationChannel(NOTIFICATION_CHANEL_ID, NOTIFICATION_CHANEL_ID, NotificationManager.IMPORTANCE_LOW)
++            )
++        }
++    }
++
++    private fun promote(notification: Notification) {
++        try {
++            startForeground(PLAYBACK_NOTIFICATION_ID, notification)
++            foreground = true
++        } catch (e: RuntimeException) {
++            if (e !is IllegalStateException && e !is SecurityException) throw e
++            // Android 12+ can refuse promotion after the app backgrounds.
++            // Keep the bound player usable and retry when the Activity resumes.
++            DebugLog.w(TAG, "Foreground playback unavailable: ${e.message}")
++            stopSelf()
++        }
++    }
+ 
+     // Controls for Android 13+ - see buildNotification function
+     private val commandSeekForward = SessionCommand(COMMAND.SEEK_FORWARD.stringValue, Bundle.EMPTY)
+@@ -50,35 +84,79 @@ class VideoPlaybackService : MediaSessionService() {
+ 
+     // Player Registry
+ 
+-    fun registerPlayer(player: ExoPlayer, from: Class<Activity>) {
++    fun registerPlayer(player: ExoPlayer) {
+         if (mediaSessionsList.containsKey(player)) {
+             return
          }
-         sourceActivity = from
+-        sourceActivity = from
  
 -        val mediaSession = MediaSession.Builder(this, player)
 +        // Groovix: the session offers Next / Previous and hands them to the app's
 +        // queue, so the notification, lock screen and headphones skip songs.
 +        val queuePlayer = object : ForwardingPlayer(player) {
++            // Media3 would expose Replay for the finished single item while JS
++            // is resolving the next one. The queue is still buffering then.
++            private fun betweenSongs() = RemoteControlHooks.playbackWanted &&
++                (super.getPlaybackState() == Player.STATE_ENDED || super.getPlaybackState() == Player.STATE_IDLE)
++            override fun getPlaybackState() = if (betweenSongs()) Player.STATE_BUFFERING else super.getPlaybackState()
++            override fun getPlayWhenReady() = betweenSongs() || super.getPlayWhenReady()
++            override fun pause() {
++                super.pause()
++                RemoteControlHooks.onPause?.run()
++            }
++            override fun stop() {
++                super.stop()
++                RemoteControlHooks.onStop?.run()
++            }
++            override fun play() {
++                // JS knows whether the held item has ended or is being replaced.
++                RemoteControlHooks.onPlay?.run() ?: super.play()
++            }
++            override fun setPlayWhenReady(value: Boolean) {
++                if (value) play() else pause()
++            }
 +            override fun getAvailableCommands(): Player.Commands =
 +                super.getAvailableCommands().buildUpon()
 +                    .add(Player.COMMAND_SEEK_TO_NEXT).add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
@@ -135,42 +516,101 @@ index 4760ea5..9866df8 100644
 +        }
 +        val mediaSession = MediaSession.Builder(this, queuePlayer)
              .setId("RNVideoPlaybackService_" + player.hashCode())
++            .apply { openApp?.let { setSessionActivity(it) } }
++            .setShowPlayButtonIfPlaybackIsSuppressed(false)
              .setCallback(VideoPlaybackCallback())
 -            .setCustomLayout(immutableListOf(seekForwardBtn, seekBackwardBtn))
              .build()
  
          mediaSessionsList[player] = mediaSession
-@@ -79,6 +100,9 @@ class VideoPlaybackService : MediaSessionService() {
+         addSession(mediaSession)
+ 
+-        val notificationId = player.hashCode()
+-        startForeground(notificationId, buildNotification(mediaSession))
++        createSessionNotification(mediaSession)
+     }
+ 
+     fun unregisterPlayer(player: ExoPlayer) {
+-        hidePlayerNotification(player)
+-        val session = mediaSessionsList.remove(player)
+-        session?.release()
++        val session = mediaSessionsList.remove(player) ?: return
++        session.release()
+         if (mediaSessionsList.isEmpty()) {
+-            cleanup()
+-            stopSelf()
++            // Fabric can drop an old view while its replacement is resolving.
++            if (RemoteControlHooks.playbackWanted) {
++                if (foreground) promote(createPlaceholderNotification())
++            } else stopPlayback(false)
          }
      }
  
-+    private fun notificationIdOf(session: MediaSession): Int =
++    private fun playerIdOf(session: MediaSession): Int =
 +        ((session.player as? ForwardingPlayer)?.wrappedPlayer ?: session.player).hashCode()
 +
      // Callbacks
  
      override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = null
-@@ -119,13 +143,13 @@ class VideoPlaybackService : MediaSessionService() {
-         }
+@@ -93,44 +171,31 @@ class VideoPlaybackService : MediaSessionService() {
+     }
  
-         if (session.player.currentMediaItem == null) {
+     override fun onTaskRemoved(rootIntent: Intent?) {
++        RemoteControlHooks.onTaskRemoved?.run()
++        if (RemoteControlHooks.playbackWanted) return
+         cleanup()
+-        stopSelf()
+     }
+ 
+     override fun onDestroy() {
++        if (running === this) running = null
+         cleanup()
+-        val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            notificationManager.deleteNotificationChannel(NOTIFICATION_CHANEL_ID)
+-        }
+         super.onDestroy()
+     }
+ 
+     private fun createSessionNotification(session: MediaSession) {
+         val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            notificationManager.createNotificationChannel(
+-                NotificationChannel(
+-                    NOTIFICATION_CHANEL_ID,
+-                    NOTIFICATION_CHANEL_ID,
+-                    NotificationManager.IMPORTANCE_LOW
+-                )
+-            )
+-        }
+-
+-        if (session.player.currentMediaItem == null) {
 -            notificationManager.cancel(session.player.hashCode())
-+            notificationManager.cancel(notificationIdOf(session))
-             return
-         }
+-            return
+-        }
++        if (!foreground && !RemoteControlHooks.paused) return
++        if (session !in mediaSessionsList.values || session.player.currentMediaItem == null) return
  
          val notification = buildNotification(session)
  
 -        notificationManager.notify(session.player.hashCode(), notification)
-+        notificationManager.notify(notificationIdOf(session), notification)
++        notificationManager.notify(PLAYBACK_NOTIFICATION_ID, notification)
      }
  
      private fun buildNotification(session: MediaSession): Notification {
-@@ -138,13 +162,48 @@ class VideoPlaybackService : MediaSessionService() {
+-        val returnToPlayer = Intent(this, sourceActivity ?: this.javaClass).apply {
+-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
++        // Never wait on a remote artwork URL on the service's main thread.
++        val artwork = session.player.mediaMetadata.artworkUri?.takeIf { it.scheme == "file" }?.let {
++            runCatching { session.bitmapLoader.loadBitmap(it).get() }.getOrNull()
+         }
+ 
+         /*
+@@ -138,13 +203,48 @@ class VideoPlaybackService : MediaSessionService() {
           * On Android 12 and bellow we need to add controls manually
           */
          return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-+            val playerId = notificationIdOf(session)
++            val playerId = playerIdOf(session)
 +            fun actionIntent(action: COMMAND, requestCode: Int) = PendingIntent.getService(
 +                this,
 +                playerId * 10 + requestCode,
@@ -185,13 +625,14 @@ index 4760ea5..9866df8 100644
 +                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                  .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
 -                .setStyle(MediaStyleNotificationHelper.MediaStyle(session))
+-                .setContentIntent(PendingIntent.getActivity(this, 0, returnToPlayer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
 +                .addAction(
 +                    androidx.media3.session.R.drawable.media3_icon_rewind,
 +                    "Seek Backward",
 +                    actionIntent(COMMAND.SEEK_BACKWARD, 0)
 +                )
 +                .addAction(
-+                    if (session.player.isPlaying) {
++                    if (RemoteControlHooks.playbackWanted) {
 +                        androidx.media3.session.R.drawable.media3_icon_pause
 +                    } else {
 +                        androidx.media3.session.R.drawable.media3_icon_play
@@ -205,50 +646,217 @@ index 4760ea5..9866df8 100644
 +                    actionIntent(COMMAND.SEEK_FORWARD, 2)
 +                )
 +                .setStyle(MediaStyleNotificationHelper.MediaStyle(session).setShowActionsInCompactView(0, 1, 2))
-+                .setContentTitle(session.player.mediaMetadata.title)
++                .setContentTitle(RemoteControlHooks.playbackTitle ?: session.player.mediaMetadata.title)
 +                .setContentText(session.player.mediaMetadata.description ?: session.player.mediaMetadata.artist)
-+                .setLargeIcon(session.player.mediaMetadata.artworkUri?.let { session.bitmapLoader.loadBitmap(it).get() })
-                 .setContentIntent(PendingIntent.getActivity(this, 0, returnToPlayer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
-+                .setOngoing(true)
++                .setLargeIcon(artwork)
++                .setContentIntent(openApp)
++                .setOngoing(RemoteControlHooks.playbackWanted)
                  .build()
          } else {
 -            val playerId = session.player.hashCode()
-+            val playerId = notificationIdOf(session)
++            val playerId = playerIdOf(session)
  
              // Action for COMMAND.SEEK_BACKWARD
              val seekBackwardIntent = Intent(this, VideoPlaybackService::class.java).apply {
-@@ -247,8 +306,12 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -189,7 +289,7 @@ class VideoPlaybackService : MediaSessionService() {
+                 // Add media control buttons that invoke intents in your media service
+                 .addAction(androidx.media3.session.R.drawable.media3_icon_rewind, "Seek Backward", seekBackwardPendingIntent) // #0
+                 .addAction(
+-                    if (session.player.isPlaying) {
++                    if (RemoteControlHooks.playbackWanted) {
+                         androidx.media3.session.R.drawable.media3_icon_pause
+                     } else {
+                         androidx.media3.session.R.drawable.media3_icon_play
+@@ -200,82 +300,132 @@ class VideoPlaybackService : MediaSessionService() {
+                 .addAction(androidx.media3.session.R.drawable.media3_icon_fast_forward, "Seek Forward", seekForwardPendingIntent) // #2
+                 // Apply the media style template
+                 .setStyle(MediaStyleNotificationHelper.MediaStyle(session).setShowActionsInCompactView(0, 1, 2))
+-                .setContentTitle(session.player.mediaMetadata.title)
++                .setContentTitle(RemoteControlHooks.playbackTitle ?: session.player.mediaMetadata.title)
+                 .setContentText(session.player.mediaMetadata.description)
+-                .setContentIntent(PendingIntent.getActivity(this, 0, returnToPlayer, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+-                .setLargeIcon(session.player.mediaMetadata.artworkUri?.let { session.bitmapLoader.loadBitmap(it).get() })
+-                .setOngoing(true)
++                .setContentIntent(openApp)
++                .setLargeIcon(artwork)
++                .setOngoing(RemoteControlHooks.playbackWanted)
+                 .build()
+         }
+     }
+ 
+-    private fun hidePlayerNotification(player: ExoPlayer) {
+-        val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        notificationManager.cancel(player.hashCode())
++    private fun cancelPauseTimeout() {
++        mainHandler.removeCallbacks(pauseTimeout)
++        RemoteControlHooks.pausedInForeground = false
+     }
+ 
+-    private fun hideAllNotifications() {
+-        val notificationManager: NotificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        notificationManager.cancelAll()
++    private fun stopPlayback(keepControls: Boolean) {
++        if (keepControls) mediaSessionsList.keys.forEach { it.pause() }
++        if (keepControls && foreground && started) {
++            // Keep the service started so a Recents swipe reaches onTaskRemoved.
++            if (!RemoteControlHooks.pausedInForeground) {
++                RemoteControlHooks.pausedInForeground = true
++                mainHandler.postDelayed(pauseTimeout, PAUSE_TIMEOUT_MS)
++            }
++            mediaSessionsList.values.firstOrNull()?.let { createSessionNotification(it) }
++            return
++        }
++        demote(keepControls)
++    }
++
++    private fun demote(keepControls: Boolean) {
++        cancelPauseTimeout()
++        // A bound service survives stopSelf(). Demote explicitly and suppress
++        // late notifications. Only a paused, playable item keeps resume controls.
++        foreground = false
++        started = false
++        if (!keepControls) mediaSessionsList.keys.forEach { it.stop() }
++        stopForeground(if (keepControls) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
++        if (keepControls) mediaSessionsList.values.firstOrNull()?.let { createSessionNotification(it) }
++        else getSystemService(NotificationManager::class.java)?.cancel(PLAYBACK_NOTIFICATION_ID)
++        stopSelf()
+     }
+ 
+     private fun cleanup() {
+-        hideAllNotifications()
+-        mediaSessionsList.forEach { (_, session) ->
+-            session.release()
+-        }
++        stopPlayback(false)
++        mediaSessionsList.values.forEach { it.release() }
+         mediaSessionsList.clear()
+     }
+ 
+     private fun createPlaceholderNotification(): Notification {
+-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            notificationManager.createNotificationChannel(
+-                NotificationChannel(
+-                    NOTIFICATION_CHANEL_ID,
+-                    NOTIFICATION_CHANEL_ID,
+-                    NotificationManager.IMPORTANCE_LOW
+-                )
+-            )
+-        }
+-
+         return NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
+             .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
+-            .setContentTitle(getString(R.string.media_playback_notification_title))
+-            .setContentText(getString(R.string.media_playback_notification_text))
++            .setContentTitle(RemoteControlHooks.playbackTitle ?: applicationInfo.loadLabel(packageManager))
++            .setContentText("Loading…")
++            .setContentIntent(openApp)
++            .setOnlyAlertOnce(true)
++            .setOngoing(true)
++            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+             .build()
      }
  
      override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-+        // Groovix: the placeholder only stands in until a session exists; after
-+        // that it would become a second, never-cancelled media notification.
-         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 -            startForeground(PLACEHOLDER_NOTIFICATION_ID, createPlaceholderNotification())
++        if (intent?.action == null && intent?.hasExtra("ACTION") != true) {
++            if (RemoteControlHooks.playbackWanted) cancelPauseTimeout()
++            started = true
 +            val session = mediaSessionsList.values.firstOrNull()
-+            if (session == null) startForeground(PLACEHOLDER_NOTIFICATION_ID, createPlaceholderNotification())
-+            else startForeground(notificationIdOf(session), buildNotification(session))
++            // Even if Stop beat this intent to the main thread, fulfil Android's
++            // startForegroundService contract before immediately tearing down.
++            promote(if (session == null) createPlaceholderNotification() else buildNotification(session))
++            if (!RemoteControlHooks.playbackWanted) stopPlayback(RemoteControlHooks.paused && session != null)
++            return START_NOT_STICKY
          }
  
-         intent?.let {
-@@ -265,7 +328,7 @@ class VideoPlaybackService : MediaSessionService() {
-                 return super.onStartCommand(intent, flags, startId)
+-        intent?.let {
+-            val playerId = it.getIntExtra("PLAYER_ID", -1)
+-            val actionCommand = it.getStringExtra("ACTION")
++        if (mediaSessionsList.isEmpty()) {
++            if (!RemoteControlHooks.playbackWanted) stopSelf()
++            return START_NOT_STICKY
++        }
++        val action = intent?.getStringExtra("ACTION")
++        if (action == null) {
++            super.onStartCommand(intent, flags, startId)
++        } else {
++            val playerId = intent?.getIntExtra("PLAYER_ID", -1) ?: return START_NOT_STICKY
++            val session = mediaSessionsList.values.find { playerIdOf(it) == playerId }
++            if (session != null) handleCommand(commandFromString(action), session)
++        }
++        return START_NOT_STICKY
++    }
+ 
+-            if (playerId < 0) {
+-                DebugLog.w(TAG, "Received Command without playerId")
+-                return super.onStartCommand(intent, flags, startId)
++    companion object {
++        private var running: VideoPlaybackService? = null
++
++        // Start on play intent, while the app is visible, before resolving
++        // the first URL. Subsequent songs reuse this same foreground service.
++        @JvmStatic
++        fun updatePlayback(context: Context, wanted: Boolean) {
++            val service = running
++            val session = service?.mediaSessionsList?.values?.firstOrNull()
++            if (!wanted) {
++                service?.stopPlayback(RemoteControlHooks.paused && session != null)
++                return
              }
+-
+-            if (actionCommand == null) {
+-                DebugLog.w(TAG, "Received Command without action command")
+-                return super.onStartCommand(intent, flags, startId)
++            service?.cancelPauseTimeout()
++            if (service != null && service.foreground && service.started) {
++                if (session == null) service.promote(service.createPlaceholderNotification())
++                else service.createSessionNotification(session)
++                return
+             }
++            requestStart(context)
++        }
  
 -            val session = mediaSessionsList.values.find { s -> s.player.hashCode() == playerId } ?: return super.onStartCommand(intent, flags, startId)
-+            val session = mediaSessionsList.values.find { s -> notificationIdOf(s) == playerId } ?: return super.onStartCommand(intent, flags, startId)
- 
-             handleCommand(commandFromString(actionCommand), session)
+-
+-            handleCommand(commandFromString(actionCommand), session)
++        // Safe on the calling thread. All player/service state stays on main.
++        @JvmStatic
++        fun requestStart(context: Context) {
++            val intent = Intent(context, VideoPlaybackService::class.java)
++            try {
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
++                else context.startService(intent)
++            } catch (e: RuntimeException) {
++                if (e !is IllegalStateException && e !is SecurityException) throw e
++                DebugLog.w(TAG, "Background service start refused: ${e.message}")
++            }
          }
-@@ -301,8 +364,9 @@ class VideoPlaybackService : MediaSessionService() {
+-        return super.onStartCommand(intent, flags, startId)
+-    }
+ 
+-    companion object {
++        private const val PAUSE_TIMEOUT_MS = 10 * 60 * 1000L
+         private const val SEEK_INTERVAL_MS = 10000L
+         private const val TAG = "VideoPlaybackService"
+-        private const val PLACEHOLDER_NOTIFICATION_ID = 9999
++        // The loading card and MediaStyle controls replace one another in place.
++        private const val PLAYBACK_NOTIFICATION_ID = 9999
+ 
+         const val NOTIFICATION_CHANEL_ID = "RNVIDEO_SESSION_NOTIFICATION"
+ 
+@@ -301,9 +451,10 @@ class VideoPlaybackService : MediaSessionService() {
              // TODO: get somehow ControlsConfig here - for now hardcoded 10000ms
  
              when (command) {
 -                COMMAND.SEEK_BACKWARD -> session.player.seekTo(session.player.contentPosition - SEEK_INTERVAL_MS)
 -                COMMAND.SEEK_FORWARD -> session.player.seekTo(session.player.contentPosition + SEEK_INTERVAL_MS)
+-                COMMAND.TOGGLE_PLAY -> handleCommand(if (session.player.isPlaying) COMMAND.PAUSE else COMMAND.PLAY, session)
 +                // The app's queue owns previous/next; seek only when nothing is listening.
 +                COMMAND.SEEK_BACKWARD -> RemoteControlHooks.onPrevious?.run() ?: session.player.seekTo(session.player.contentPosition - SEEK_INTERVAL_MS)
 +                COMMAND.SEEK_FORWARD -> RemoteControlHooks.onNext?.run() ?: session.player.seekTo(session.player.contentPosition + SEEK_INTERVAL_MS)
-                 COMMAND.TOGGLE_PLAY -> handleCommand(if (session.player.isPlaying) COMMAND.PAUSE else COMMAND.PLAY, session)
++                COMMAND.TOGGLE_PLAY -> handleCommand(if (RemoteControlHooks.playbackWanted) COMMAND.PAUSE else COMMAND.PLAY, session)
                  COMMAND.PLAY -> session.player.play()
                  COMMAND.PAUSE -> session.player.pause()
+                 else -> DebugLog.w(TAG, "Received COMMAND.NONE - was there an error?")

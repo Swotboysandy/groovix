@@ -22,7 +22,7 @@ import { updateAppSettings, useAppSettings, type AppSettings, type StreamSource 
 import { validateListenBrainzToken } from '../services/listenbrainz';
 import { BACKUP_PATH, exportData, importData } from '../services/backup';
 import { TRANSLATION_LANGUAGES } from '../services/lyricsTranslation';
-import { connectYouTube, currentYouTubeUser, signInWithGoogle, signOutOfGoogle, type YouTubeUser } from '../services/youtubeAccount';
+import { connectYouTube, currentYouTubeUser, signInWithGoogle, signOutOfGoogle, YOUTUBE_OPEN_TO_ALL, type YouTubeUser } from '../services/youtubeAccount';
 import { LYRICS_SOURCES, type LyricsSourceId } from '../services/lyrics';
 import { clearPrefs, getPrefs, savePrefs, GENRE_LIST, type PlaybackQuality, type UserPrefs } from '../store/preferences';
 import { getUserProfile, type UserProfile } from '../store/userProfile';
@@ -275,7 +275,7 @@ export default function SettingsScreen({ navigation }: any) {
                     onPress={ytBusy ? undefined : ytUser ? confirmSignOut : signIn}
                     c={c}
                 /> },
-                ...(ytUser && !ytUser.youtube ? [{ key: 'youtube', terms: 'youtube google playlists likes subscriptions connect', node: <SettingsRow
+                ...(YOUTUBE_OPEN_TO_ALL && ytUser && !ytUser.youtube ? [{ key: 'youtube', terms: 'youtube google playlists likes subscriptions connect', node: <SettingsRow
                     leading={<Ionicons name="logo-youtube" size={ICON_SIZE} color={c.onBackground} />}
                     title="Connect YouTube"
                     subtitle="Bring your playlists, likes and subscriptions"

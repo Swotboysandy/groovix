@@ -17,10 +17,12 @@ import { usePlayerSummary } from '../context/PlayerContext';
 import { useTheme } from '../context/ThemeContext';
 import SkeletonPulse from '../components/SkeletonPulse';
 import { useScreenStatusBar } from '../hooks/useScreenStatusBar';
-import { useSongMenu } from '../components/SongMenu';
+import { releaseTarget, useSongMenu } from '../components/SongMenu';
+import { useAppDialog } from '../context/DialogContext';
+import { importedSongs, isReleaseLiked, toggleLikedRelease, useLikedReleases } from '../store/likedReleases';
 import Button from '../components/Button';
 import { BackCircle, glassStyles } from '../components/GlassHeader';
-import { playlistSongs, musicBrowse, youtubeBrowseParams, youtubeTrack, type YtPlaylist } from '../services/ytmusic';
+import { playlistSongs, musicBrowse, youtubeAlbum, youtubeBrowseParams, youtubeTrack, youtubeTrackId, type YtPlaylist } from '../services/ytmusic';
 import { ACCENT_FILL, ON_ACCENT, GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, PLAYING_ACCENT, SHELF_CARD_WIDTH, trackColumnWidth, type GXColors } from '../theme/groovix';
 
 const SLEEVE_FRACTION = 0.76;
@@ -116,7 +118,15 @@ function SectionHeading({ title, c, onShowAll }: { title: string; c: GXColors; o
 }
 
 export default function AlbumDetailScreen({ route, navigation }: any) {
-    const params: Params = route.params || {};
+    // Home also sends Music albums through the older playlist route.
+    const params: Params = useMemo(() => {
+        const input: Params = route.params || {};
+        if (!input.ytPlaylistId?.startsWith('MPRE')) return input;
+        const data = input.ytPlaylistData;
+        return { ytAlbumId: input.ytPlaylistId, albumData: youtubeAlbum({
+            browseId: input.ytPlaylistId, title: data?.title ?? '', artist: data?.subtitle ?? '', thumbnail: data?.thumbnail,
+        }) };
+    }, [route.params]);
     const { playPlaylist, currentTrack } = usePlayerSummary();
     const { colors, theme } = useTheme();
     useScreenStatusBar('light-content', colors.background);
@@ -127,13 +137,18 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
     const collection = params.collection ? COLLECTIONS[params.collection] : null;
     const isPlaylist = params.playlistId != null || params.ytPlaylistId != null || collection != null;
     const songMenu = useSongMenu();
+    const { showDialog } = useAppDialog();
+    const likes = useLikedReleases(!isArtist && !collection);
     const [reversed, setReversed] = useState(false);
 
     const [album, setAlbum] = useState<(Album & { copyright?: string }) | null>(params.albumData ?? null);
     const [playlist, setPlaylist] = useState<Playlist | null>(params.playlistData ?? (params.ytPlaylistData ? {
-        id: params.ytPlaylistData.browseId, title: params.ytPlaylistData.title, cover: params.ytPlaylistData.thumbnail ?? '',
-        numberOfTracks: 0, duration: 0, creatorName: 'YouTube Music',
+        id: params.ytPlaylistData.browseId, ytBrowseId: params.ytPlaylistId, title: params.ytPlaylistData.title, cover: params.ytPlaylistData.thumbnail ?? '',
+        numberOfTracks: 0, duration: 0, creatorName: params.ytPlaylistData.subtitle,
     } : null));
+    const release = isArtist || collection ? null : isPlaylist ? playlist : album;
+    const liked = !!(release && likes && isReleaseLiked(likes, release));
+    const kind = isPlaylist ? 'playlist' : 'album';
     const [artist, setArtist] = useState<Artist | null>(params.artistData ?? null);
     const [tracks, setTracks] = useState<Track[]>([]);
     const [albums, setAlbums] = useState<Album[]>([]);
@@ -160,7 +175,11 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                     setArtist(current => ({ id: current?.id ?? 0, ...current, name: page.title || current?.name || '', picture: page.thumbnail || current?.picture, ytBrowseId: params.ytArtistId }));
                     setAlbums(page.albums);
                 } else {
-                    setAlbum(current => ({ id: current?.id ?? 0, ...current, title: page.title || current?.title || '', cover: page.thumbnail || current?.cover || '', ytBrowseId: params.ytAlbumId }));
+                    setAlbum(current => ({
+                        id: youtubeTrackId(params.ytAlbumId!),
+                        ...current, title: page.title || current?.title || '', cover: page.thumbnail || current?.cover || '', ytBrowseId: params.ytAlbumId,
+                        artist: current?.artist?.name ? current.artist : { id: 0, name: page.credit || page.songs[0]?.artist || '' },
+                    }));
                 }
             } else if (params.artistId != null) {
                 const page = await API.getArtist(params.artistId);
@@ -191,11 +210,15 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                 const page = await playlistSongs(params.ytPlaylistId);
                 if (!live) return;
                 setPlaylist(current => ({
-                    id: params.ytPlaylistId!, title: page.title || current?.title || '', cover: page.thumbnail || current?.cover || '',
-                    numberOfTracks: page.songs.length, duration: 0, creatorName: 'YouTube Music',
+                    id: params.ytPlaylistId!, ytBrowseId: params.ytPlaylistId, title: page.title || current?.title || '', cover: page.thumbnail || current?.cover || '',
+                    numberOfTracks: page.songs.length, duration: 0, creatorName: page.credit || current?.creatorName || 'YouTube Music',
                 }));
                 setTracks(page.songs.map(youtubeTrack));
                 setBrowseContinuation(page.continuation);
+            } else if (params.playlistData?.importedId) {
+                const songs = await importedSongs(params.playlistData.importedId);
+                if (!live) return;
+                setTracks(songs);
             } else if (params.playlistId != null) {
                 const page = await API.getPlaylist(params.playlistId);
                 if (!live) return;
@@ -218,7 +241,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
             if (live) { setLoadError('Could not load this page. Go back and try again.'); setLoading(false); }
         });
         return () => { live = false; };
-    }, [params.ytArtistId, params.ytAlbumId, params.albumId, params.playlistId, params.artistId, params.albumData, params.ytPlaylistId, params.collection, params.youtubePlaylistId]);
+    }, [params.ytArtistId, params.ytAlbumId, params.albumId, params.playlistId, params.playlistData?.importedId, params.artistId, params.albumData, params.ytPlaylistId, params.collection, params.youtubePlaylistId]);
 
     const detailGeneration = useRef(0);
     useEffect(() => { detailGeneration.current += 1; return () => { detailGeneration.current += 1; }; }, [params.ytArtistId, params.ytAlbumId, params.ytPlaylistId]);
@@ -434,10 +457,18 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                                 </TouchableOpacity>
                             )}
                             {!!meta && <Text style={[GX_TYPE.labelMedium, styles.meta, { color: 'rgba(255,255,255,0.72)' }]} numberOfLines={1}>{meta}</Text>}
-                            {tracks.length > 0 && (
+                            {(tracks.length > 0 || (!!release?.title && likes)) && (
                                 <View style={styles.releaseActions}>
-                                    <CircleIconButton icon="shuffle" label="Shuffle" onPress={shuffle} size={RELEASE_SIDE_BUTTON} c={c} />
-                                    <Button label="Play" icon="play" onPress={() => play(0)} style={styles.playPill} />
+                                    {tracks.length > 0 && <>
+                                        <CircleIconButton icon="shuffle" label="Shuffle" onPress={shuffle} size={RELEASE_SIDE_BUTTON} c={c} />
+                                        <Button label="Play" icon="play" onPress={() => play(0)} style={styles.playPill} />
+                                    </>}
+                                    {!!release?.title && likes && <CircleIconButton
+                                        icon={liked ? 'heart' : 'heart-outline'}
+                                        label={liked ? `Remove from liked ${kind}s` : `Like ${kind}`}
+                                        onPress={() => toggleLikedRelease(release).catch(() => showDialog({ title: 'Could not save changes', message: 'Please try again.' }))}
+                                        size={RELEASE_SIDE_BUTTON} c={c}
+                                    />}
                                 </View>
                             )}
                         </View>
@@ -481,7 +512,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                     {tracks.length > 1 && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => setReversed(r => !r)} accessibilityRole="button" accessibilityLabel="Sort">
                         <Ionicons name="filter" size={24} color="#FFFFFF" />
                     </TouchableOpacity>}
-                    {album && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => songMenu({ kind: 'album', album }, navigation)} accessibilityRole="button" accessibilityLabel="More">
+                    {!!release?.title && <TouchableOpacity style={glassStyles.capsuleButton} onPress={() => songMenu(releaseTarget(release, true), navigation)} accessibilityRole="button" accessibilityLabel="More">
                         <Ionicons name="ellipsis-horizontal" size={24} color="#FFFFFF" />
                     </TouchableOpacity>}
                 </View>
