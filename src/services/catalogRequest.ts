@@ -1,7 +1,10 @@
 /** Catalog-only GET: deadline covers headers AND JSON, with one transient retry. */
-export async function catalogRequest(url: string, timeoutMs = 6000): Promise<unknown> {
+export async function catalogRequest(url: string, timeoutMs = 6000, signal?: AbortSignal): Promise<unknown> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (signal?.aborted) throw new Error('Search cancelled');
         const controller = new AbortController();
+        const cancel = () => controller.abort();
+        signal?.addEventListener('abort', cancel);
         let retryable = true;
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         let onAbort: (() => void) | undefined;
@@ -27,6 +30,7 @@ export async function catalogRequest(url: string, timeoutMs = 6000): Promise<unk
             if (!retryable || attempt === 1 || controller.signal.aborted) throw error;
         } finally {
             clearTimeout(timer);
+            signal?.removeEventListener('abort', cancel);
             if (onAbort) controller.signal.removeEventListener('abort', onAbort);
         }
         await new Promise<void>(resolve => setTimeout(resolve, 300));

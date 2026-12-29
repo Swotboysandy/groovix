@@ -38,22 +38,26 @@ type AppStreamQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH' | 'LOW';
 
 async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = API_TIMEOUT_MS): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (init?.signal?.aborted) throw new Error('Search cancelled');
+    const abort = () => controller.abort();
+    init?.signal?.addEventListener('abort', abort);
+    const timer = setTimeout(abort, timeoutMs);
     try {
         return await fetch(url, { ...init, signal: controller.signal });
     } finally {
         clearTimeout(timer);
+        init?.signal?.removeEventListener('abort', abort);
     }
 }
 
 /** While the stream server sleeps or starts it answers with a web page (or not at all): skip it briefly. */
 const HIFI_REST_MS = 60_000;
 let hifiRestUntil = 0;
-async function hifiFetch(url: string, timeoutMs = API_TIMEOUT_MS, lastTry = false): Promise<Response> {
+async function hifiFetch(url: string, timeoutMs = API_TIMEOUT_MS, lastTry = false, signal?: AbortSignal): Promise<Response> {
     if (Date.now() < hifiRestUntil) throw new Error('Stream server is resting');
     let res: Response;
     try {
-        res = await fetchWithTimeout(url, undefined, timeoutMs);
+        res = await fetchWithTimeout(url, { signal }, timeoutMs);
     } catch (error) {
         if (lastTry) hifiRestUntil = Date.now() + HIFI_REST_MS;
         throw error;
@@ -68,9 +72,9 @@ async function hifiFetch(url: string, timeoutMs = API_TIMEOUT_MS, lastTry = fals
 // Catalogue hosts, tried in order: the hifi server first, Monochrome as backup.
 const CATALOG_URLS = [HIFI_API_URL, MONOCHROME_URL].filter(Boolean);
 
-async function tidalCatalogFetch(base: string, path: string, timeoutMs = API_TIMEOUT_MS) {
+async function tidalCatalogFetch(base: string, path: string, timeoutMs = API_TIMEOUT_MS, signal?: AbortSignal) {
     if (base === HIFI_API_URL && Date.now() < hifiRestUntil) throw new Error('Stream server is resting');
-    const response = await fetchWithTimeout(`${base}${path}`, undefined, timeoutMs);
+    const response = await fetchWithTimeout(`${base}${path}`, { signal }, timeoutMs);
     // HTML on a Tidal path doesn't mean the FLAC endpoint is asleep.
     if (/text\/html/i.test(response.headers?.get?.('content-type') || '')) throw new Error('Invalid catalogue response');
     return response;
@@ -853,7 +857,21 @@ function qualityFromManifest(format: StreamData['format'], requested: AppStreamQ
     return requested;
 }
 
+let tidalAuthRetryAt = 0;
+async function tidalMetadata(path: string, signal?: AbortSignal) {
+    if (Date.now() < tidalAuthRetryAt) return null;
+    const response = await fetchWithTimeout(`https://api.tidal.com/v1/${path}`, { signal }, 1800);
+    if (response.status === 401 || response.status === 403) tidalAuthRetryAt = Date.now() + 300000;
+    return response.ok ? response : null;
+}
+
 export const API = {
+    async searchTidalDirect(query: string, signal?: AbortSignal): Promise<Track[]> {
+        const response = await tidalMetadata(`search/tracks?query=${encodeURIComponent(query.trim())}&limit=25&offset=0&countryCode=US`, signal);
+        if (!response) return [];
+        const data = await response.json();
+        return Array.isArray(data?.items) ? data.items.filter((item: any) => item?.id && item.title).map(mapTidalItem) : [];
+    },
     getCoverUrl(coverId?: string, size: number = 640): string {
         if (!coverId) return '';
         if (coverId.startsWith('/') || coverId.startsWith('file://')) return coverId;
@@ -914,24 +932,24 @@ export const API = {
         finally { trackSearchRequests.delete(cacheKey); }
     },
 
-    async searchQobuz(query: string): Promise<Track[]> {
+    async searchQobuz(query: string, signal?: AbortSignal): Promise<Track[]> {
         if (!HIFI_API_URL) return [];
-        const response = await hifiFetch(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=25`, 5000);
+        const response = await hifiFetch(`${HIFI_API_URL}/search/tracks?q=${encodeURIComponent(query)}&limit=25`, 5000, false, signal);
         if (!response.ok) return [];
         return sectionItems(await response.json(), 'tracks').map(mapQobuzTrack).filter((item): item is Track => !!item);
     },
 
-    async searchSaavn(query: string): Promise<Track[]> {
-        const json = objectRecord(await catalogRequest(`${SAAVN_SEARCH_URL}${encodeURIComponent(query)}`));
+    async searchSaavn(query: string, signal?: AbortSignal): Promise<Track[]> {
+        const json = objectRecord(await catalogRequest(`${SAAVN_SEARCH_URL}${encodeURIComponent(query)}`, 6000, signal));
         return Array.isArray(json.results) ? json.results.map(mapSaavnTrack).filter((item): item is Track => !!item) : [];
     },
 
     /** Search each mirror independently so a stalled host can't hide the other one's results. */
-    async searchTidalHost(query: string, key: keyof CatalogSearchResult, host: 'hifi' | 'monochrome'): Promise<Partial<CatalogSearchResult>> {
+    async searchTidalHost(query: string, key: keyof CatalogSearchResult, host: 'hifi' | 'monochrome', signal?: AbortSignal): Promise<Partial<CatalogSearchResult>> {
         const base = host === 'hifi' ? HIFI_API_URL : MONOCHROME_URL;
         if (!base) return {};
         const parameter = { tracks: 's', artists: 'a', albums: 'al', playlists: 'p' }[key];
-        const response = await tidalCatalogFetch(base, `/search/?${parameter}=${encodeURIComponent(query)}`, 5000);
+        const response = await tidalCatalogFetch(base, `/search/?${parameter}=${encodeURIComponent(query)}`, 5000, signal);
         if (!response.ok) return {};
         const json = await response.json();
         const items: any[] = Array.isArray(json?.data?.items) ? json.data.items : sectionItems(json, key);
@@ -943,9 +961,9 @@ export const API = {
         }
     },
 
-    async searchRhythmax(query: string): Promise<Track[]> {
+    async searchRhythmax(query: string, signal?: AbortSignal): Promise<Track[]> {
         try {
-            const json = objectRecord(await catalogRequest(`${RHYTHMAX_URL}/tracks?q=${encodeURIComponent(query)}`));
+            const json = objectRecord(await catalogRequest(`${RHYTHMAX_URL}/tracks?q=${encodeURIComponent(query)}`, 6000, signal));
             const items: any[] = Array.isArray(json?.items) ? json.items : [];
             return items.filter(i => i?.id && i?.title).map(mapTidalItem);
         } catch {
@@ -1045,7 +1063,8 @@ export const API = {
 
     async getTrackInfo(trackId: number): Promise<TrackQualityInfo> {
         try {
-            let res = await catalogFetch(`/info/?id=${trackId}`).catch(() => null);
+            let res = await tidalMetadata(`tracks/${trackId}?countryCode=US`).catch(() => null);
+            if (!res) res = await catalogFetch(`/info/?id=${trackId}`).catch(() => null);
             if (!res?.ok) res = await fetchWithTimeout(`${RHYTHMAX_URL}/track?id=${trackId}`);
             if (!res.ok) throw new Error('Info fetch failed');
             const json = await res.json();

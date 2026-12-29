@@ -86,7 +86,7 @@ function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => 
     };
     const api = { getCoverUrl: () => 'https://image.example/cover.jpg', getTrackStreamData: async () => ({ url: 'https://stream.example/song.mp3', isDash: false }), getFreeFallbackStream: async () => null, ...apiOverrides };
     const load = loader({
-        react, 'react-native': { StyleSheet: { create: styles => styles }, NativeModules: {}, DeviceEventEmitter: { emit: () => {} } }, 'react-native-video': 'Video',
+        react, 'react-native': { StyleSheet: { create: styles => styles }, NativeModules: {}, DeviceEventEmitter: { emit: () => {} } }, 'react-native-video': 'Video', '../components/PlaybackDeck': 'Video',
         'react-native-fs': { CachesDirectoryPath: '/cache', exists: async () => false, ...fsOverrides },
         '../api': { API: api },
         '../store/preferences': { getPrefs: async () => null, savePrefs: async () => {}, ARTIST_LIST: [] },
@@ -150,6 +150,7 @@ test('playback does not wait for notification artwork to download', async () => 
     await delay(1);
     const { video } = harness.render();
     assert.equal(video.props.source.uri, 'https://stream.example/song.mp3');
+    assert.equal(video.props.source.metadata.imageUri, 'https://image.example/cover.jpg');
 });
 
 test('old next-track lookup cannot override a new manual selection', async () => {
@@ -545,7 +546,7 @@ test('artist browse follows the authoritative Songs playlist before exposing its
 
 // Execute the real search screen's handlers with inert native views. No device,
 // Metro or browser is needed; async provider results remain controllable.
-function searchScreenHarness(searchMusic) {
+function searchScreenHarness(searchMusic, usePromos = () => null) {
     const slots = []; let cursor = 0;
     const react = {
         createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
@@ -565,9 +566,10 @@ function searchScreenHarness(searchMusic) {
         '../services/haptics': { haptic: noOp },
         '../components/GlassHeader': { ProfileCircle: 'ProfileCircle' },
         '../components/SongMenu': { useSongMenu: () => noOp },
-        '../services/search': { searchYouTube: searchMusic, searchWithPlaybackFallback: async (...args) => ({ ...await searchMusic(...args), provider: 'youtube' }) },
+        '../services/search': { searchRowID: track => String(track.id), searchPreview: searchMusic, searchWithPlaybackFallback: async (...args) => ({ ...await searchMusic(...args), provider: 'youtube' }) },
         '../services/ytmusic': { searchMusic, searchSuggestions: async () => [], youtubeBrowseParams: item => ({ ytAlbumId: item.ytBrowseId }), trackIds: item => [item.id] },
         '../components/Button': 'Button',
+        '../components/ProductPromos': { PromoBanner: 'PromoBanner', usePromos },
         '../api': { API: { getCoverUrl: value => value } },
         '../store/searchHistory': {}, '../store/listeningProfile': {}, '../store/preferences': {},
         '../context/PlayerContext': { usePlayerSummary: () => ({ playTrack: noOp, addToQueue: noOp }) },
@@ -592,6 +594,25 @@ function searchScreenHarness(searchMusic) {
     return { render, nodes, text };
 }
 const emptySearch = () => ({ tracks: [], albums: [], artists: [], playlists: [], continuation: null });
+
+test('Search inserts one dismissible poster after five results without replacing albums', async () => {
+    const albums = Array.from({ length: 9 }, (_, id) => ({ id, title: 'Record ' + id }));
+    let promos = Array.from({ length: 7 }, (_, id) => ({ id }));
+    const h = searchScreenHarness(async () => ({ ...emptySearch(), albums }), () => promos);
+    const nodes = () => h.nodes(h.render());
+    nodes().find(n => n.type === 'TextInput').props.onChangeText('records');
+    await nodes().find(n => n.props?.accessibilityLabel === 'Search').props.onPress();
+    nodes().find(n => n.props?.accessibilityState && h.text(n) === 'Albums').props.onPress();
+    await delay(0);
+    const results = nodes();
+    const posters = results.filter(n => n.type === 'PromoBanner');
+    assert.equal(posters.length, 1);
+    const titles = results.filter(n => n.type === 'Text' && /^Record /.test(h.text(n)));
+    assert.equal(titles.length, albums.length);
+    assert.equal(titles.filter(n => results.indexOf(n) < results.indexOf(posters[0])).length, 5);
+    promos = null;
+    assert.ok(!nodes().some(n => n.type === 'PromoBanner'));
+});
 
 test('real search-screen tabs request their own BitChord filter instead of filtering the Songs page', async () => {
     const calls = [];
@@ -911,9 +932,10 @@ for (const inline of [false, true]) test(`offline DASH packages ${inline ? 'inli
     assert.ok(local.includes('.dash/segment-$Number$.m4s'));
 });
 
-test('leaving JAM while its initial poll is pending cannot restore queue or restart timers', async () => {
+function jamHarness(player = {}) {
     const slots = []; let cursor = 0; let finishPoll; let timers = 0;
-    const pending = new Promise(resolve => { finishPoll = resolve; });
+    let pending = new Promise(resolve => { finishPoll = resolve; });
+    let poll;
     const noOp = () => {};
     const react = {
         createContext: () => ({ Provider: 'Provider' }),
@@ -929,18 +951,109 @@ test('leaving JAM while its initial poll is pending cannot restore queue or rest
     const writes = [];
     const { JamProvider } = loader({
         react, 'react-native': {},
-        './PlayerContext': { usePlayer: () => ({ setOnTrackEnd: noOp }) },
+        './PlayerContext': { usePlayer: () => ({ setOnTrackEnd: noOp, ...player }) },
         '../services/playbackClock': { playbackClock: { get: () => 0, subscribe: () => noOp } },
         '../config/supabase': { supabase: { from: () => ({
             upsert: async row => { writes.push(row); return {}; },
             select: () => ({ eq: () => ({
-                limit: async () => ({ data: [{ data: { isHost: true } }] }),
+                limit: async n => ({ data: n === 1 ? [] : [{ data: { isHost: true } }] }),
                 then: (resolve, reject) => pending.then(resolve, reject),
             }) }),
             delete: () => ({ eq: () => ({ eq: () => Promise.resolve({}) }) }),
         }) } },
-    }, { setInterval: () => ++timers, clearInterval: noOp })('src/context/JamContext.tsx');
+    }, { setInterval: fn => { if (!timers) poll = fn; return ++timers; }, clearInterval: noOp })('src/context/JamContext.tsx');
     const render = () => { cursor = 0; return JamProvider({ children: null }).props.value; };
+    return {
+        render, finishPoll, writes, timers: () => timers,
+        refresh: data => { pending = Promise.resolve({ data }); return poll(); },
+    };
+}
+
+test('Jam host announces a queued song without starting the clock before audio loads', async () => {
+    const calls = [];
+    const h = jamHarness({ playTrack: song => calls.push(song.id) });
+    h.finishPoll({ data: [] });
+    await h.render().createRoom('DJ');
+    h.render().addLikedToQueue([track(1), track(2)]);
+    assert.equal(h.writes.at(-1).data.playback.status, 'paused');
+    h.render().skipNext();
+    assert.equal(h.writes.at(-1).data.playback.status, 'paused');
+    assert.deepEqual(calls, [1, 2]);
+});
+
+test('Jam listener starts once, ignores stale host updates and uses the newest clock at load', async () => {
+    const calls = [];
+    const h = jamHarness({ playTrack: (...args) => calls.push(args) });
+    const ts = Date.now();
+    const row = (id, status, ms, offset) => [{ client_id: 'dj', data: {
+        name: 'DJ', isHost: true, playback: { track: track(id), status, position_ms: ms, ts: ts + offset },
+    } }];
+    h.finishPoll({ data: row(1, 'paused', 0, -9000) });
+    await h.render().joinRoom('ROOM', 'Guest');
+    assert.equal(calls.length, 0);
+    await h.refresh(row(1, 'playing', 0, -7000));
+    await h.refresh(row(1, 'playing', 17000, 0));
+    await h.refresh(row(2, 'playing', 0, -8000));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0].id, 1);
+    assert.ok(Math.abs(calls[0][2]() - 17) < 1);
+    h.render().leaveRoom();
+    assert.equal(calls[0][2](), undefined);
+});
+
+test('Jam holds audio until the live seek, then consumes the callback only once', async () => {
+    const h = playerHarness();
+    let reads = 0;
+    h.render().player.playTrack(track(1), 2, () => { reads++; return 12; });
+    await delay(0);
+    assert.equal(h.render().video.props.paused, true);
+    h.render().video.props.onLoad({ duration: 240 });
+    assert.equal(h.time(), 12);
+    assert.equal(h.render().video.props.paused, false);
+    h.render().video.props.onLoad({ duration: 240 });
+    assert.equal(reads, 1);
+});
+
+test('a personal track replacing a loading Jam song never inherits its live seek', async () => {
+    const h = playerHarness();
+    h.render().player.playTrack(track(1), 8, () => 50);
+    h.render().player.playTrack(track(2));
+    await delay(0);
+    assert.equal(h.render().video.props.paused, false);
+    h.render().video.props.onLoad({ duration: 240 });
+    assert.equal(h.time(), 0);
+});
+
+test('Jam ignores 60 playback-only polls but updates equal-count voters and removals', async () => {
+    const { render, finishPoll, refresh } = jamHarness();
+    const rows = Array.from({ length: 8 }, (_, i) => ({
+        client_id: String(i), data: {
+            name: 'Member' + i, isHost: !i, votes: i === 0 ? ['1:0'] : [],
+            adds: Array.from({ length: 40 }, (_, j) => ({ id: i + ':' + j, ts: i * 40 + j, track: track(i * 40 + j + 1) })),
+        },
+    }));
+    finishPoll({ data: rows });
+    await render().joinRoom('ROOM', 'Guest');
+    const original = render().sortedQueue;
+    assert.equal(original.length, 320);
+    assert.equal(original[0].id, '1:0');
+    for (let i = 0; i < 60; i++) {
+        await refresh(rows.map(row => ({ ...row, data: { ...row.data, playback: { ts: i, track: null } } })));
+        assert.equal(render().sortedQueue, original);
+    }
+    rows[0].data.votes = [];
+    rows[2].data.votes = ['1:0'];
+    await refresh(rows);
+    assert.equal(render().sortedQueue[0].voters[0], 'Member2');
+    rows[1].data.removed = ['1:0'];
+    await refresh(rows);
+    assert.equal(render().sortedQueue.length, 319);
+    assert.equal(render().sortedQueue[0].id, '0:0');
+    render().leaveRoom();
+});
+
+test('leaving JAM while its initial poll is pending cannot restore queue or restart timers', async () => {
+    const { render, finishPoll, writes, timers } = jamHarness();
     const entering = render().joinRoom('ROOM', 'Guest');
     await delay(10);
     assert.equal(writes.length, 1);
@@ -952,7 +1065,7 @@ test('leaving JAM while its initial poll is pending cannot restore queue or rest
     assert.equal(render().room, null);
     assert.equal(render().sortedQueue.length, 0);
     assert.equal(render().isConnected, false);
-    assert.equal(timers, 0);
+    assert.equal(timers(), 0);
 });
 
 test('song progress never re-renders the player state', async () => {

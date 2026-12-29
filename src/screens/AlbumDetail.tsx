@@ -2,7 +2,7 @@
 // Releases get the centred sleeve over a blurred wash; artists get the
 // full-bleed photo, the play circle and paged top songs.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Image, ScrollView, Share, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
+import { FlatList, Image, ScrollView, Share, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import LinearGradient from 'react-native-linear-gradient';
 import MaskedView from '@react-native-masked-view/masked-view';
@@ -264,6 +264,7 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
         finally { if (generation === detailGeneration.current) setLoadingMore(false); }
     };
 
+    const orderedTracks = useMemo(() => reversed ? tracks.slice().reverse() : tracks, [tracks, reversed]);
     const play = useCallback((index = 0) => { if (tracks.length) playPlaylist(tracks, index); }, [tracks, playPlaylist]);
     const shuffle = useCallback(() => {
         if (!tracks.length) return;
@@ -382,7 +383,14 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                     <View style={[StyleSheet.absoluteFill, isArtist ? styles.artistTint : styles.tint]} />
                 </View>
             ) : null}
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}>
+            <FlatList
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.content}
+                data={isArtist || loading ? [] : orderedTracks}
+                windowSize={5}
+                keyExtractor={(track, index) => track.id + '-' + (reversed ? tracks.length - 1 - index : index)}
+                renderItem={({ item, index }) => songRow(item, index, !isPlaylist, orderedTracks)}
+                ListHeaderComponent={<>
                 {isArtist && !tintArt && background}
                 {isArtist && tintArt && (
                     <View style={[styles.pageBackground, { height: artHeight }]} pointerEvents="none">
@@ -472,15 +480,20 @@ export default function AlbumDetailScreen({ route, navigation }: any) {
                                 </View>
                             )}
                         </View>
-                        {loading ? skeleton : (reversed ? tracks.slice().reverse() : tracks).map((track, index, list) => songRow(track, index, !isPlaylist, list))}
-                        {!!album?.copyright && <Text style={[GX_TYPE.labelMedium, styles.copyright, { color: c.onSurfaceVariant }]}>{album.copyright}</Text>}
-                        {albumShelf(`More by ${album?.artist?.name || 'this artist'}`, moreByArtist)}
+                        {loading && skeleton}
                     </>
                 )}
+                </>}
+                ListFooterComponent={<>
+                {!isArtist && <>
+                        {!!album?.copyright && <Text style={[GX_TYPE.labelMedium, styles.copyright, { color: c.onSurfaceVariant }]}>{album.copyright}</Text>}
+                        {albumShelf(`More by ${album?.artist?.name || 'this artist'}`, moreByArtist)}
+                </>}
                 {!loading && !loadError && !isArtist && tracks.length === 0 && <Text style={[GX_TYPE.bodyMedium, { color: 'rgba(255,255,255,0.72)', padding: PAGE_GUTTER, textAlign: 'center' }]}>{params.collection === 'downloads' ? 'Songs you download show up here' : params.collection === 'liked' ? 'Songs you like show up here' : 'No songs here yet'}</Text>}
                 {loadError && <Text accessibilityRole="alert" style={[GX_TYPE.bodyMedium, { color: c.onSurfaceVariant, padding: PAGE_GUTTER }]}>{loadError}</Text>}
                 {!loading && browseContinuation && <Button label="Load more songs" variant="secondary" size="medium" onPress={loadMoreBrowse} loading={loadingMore} style={{ margin: PAGE_GUTTER }} />}
-            </ScrollView>
+                </>}
+            />
 
             {/* Floating back button over the art */}
             <BackCircle style={[styles.back, { top: insets.top + 6 }]} />

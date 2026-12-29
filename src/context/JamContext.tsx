@@ -209,7 +209,12 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     const seekRef = useRef(seek);
     useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
     useEffect(() => { currentTrackRef.current = currentTrack; }, [currentTrack]);
-    useEffect(() => playbackClock.subscribe(() => { currentTimeRef.current = playbackClock.get(); }), []);
+    const roomSlug = room?.slug;
+    useEffect(() => {
+        if (!roomSlug) return;
+        currentTimeRef.current = playbackClock.get();
+        return playbackClock.subscribe(() => { currentTimeRef.current = playbackClock.get(); });
+    }, [roomSlug]);
     useEffect(() => { isBufferingRef.current = isBuffering; }, [isBuffering]);
     useEffect(() => { playTrackRef.current = playTrack; }, [playTrack]);
     useEffect(() => { togglePlayPauseRef.current = togglePlayPause; }, [togglePlayPause]);
@@ -217,6 +222,19 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     const hostPosRef = useRef<{ trackId: number; pos: number; at: number } | null>(null);
     const behindRef = useRef(false);
+
+    const startFollower = useCallback((track: Track, position: number) => {
+        const client = clientIdRef.current;
+        lastRequestedTrackRef.current = track;
+        lastAutoSyncRef.current = Date.now();
+        playTrackRef.current(track, position > 1 ? position : 0, () => {
+            const hp = hostPosRef.current;
+            const np = nowPlayingRef.current;
+            if (!roomReadyRef.current || clientIdRef.current !== client || !hp || !np || !sameTrack(np.track, track)) return;
+            lastAutoSyncRef.current = Date.now();
+            return hp.pos + (np.playing ? Math.max(0, Date.now() - hp.at) / 1000 : 0);
+        });
+    }, []);
 
     // ── Write our own row (HTTP upsert) ───────────────────────────────────────
     const pushState = useCallback(async () => {
@@ -245,29 +263,37 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             setRoom(prev => prev ? { ...prev, participants } : prev);
         }
 
-        const removed = new Set<string>();
-        for (const m of members) for (const r of (m.removed || [])) removed.add(r);
-
-        // queue: merge everyone's adds, count votes, sort by votes then insertion order
-        const byId = new Map<string, { id: string; track: Track; ts: number; addedBy: string }>();
-        for (const m of members) {
-            for (const a of (m.adds || [])) {
-                if (!byId.has(a.id)) byId.set(a.id, { ...a, addedBy: m.name });
-            }
-        }
-        const jamTracks: JamTrack[] = [];
-        for (const [id, a] of byId) {
-            if (removed.has(id)) continue;
-            const voters = members.filter(m => (m.votes || []).includes(id)).map(m => m.name);
-            jamTracks.push({ id, track: a.track, addedBy: a.addedBy, votes: voters.length, voters });
-        }
-        // sort by votes, stable tiebreak by original add time (equal-vote tracks don't reshuffle)
-        const tsOf = (id: string) => byId.get(id)?.ts ?? 0;
-        jamTracks.sort((x, y) => (y.votes - x.votes) || (tsOf(x.id) - tsOf(y.id)));
-        queueRef.current = jamTracks;
-        const qSig = jamTracks.map(t => `${t.id}:${t.votes}`).join('|');
+        // Additions have immutable IDs. Ignore playback timestamps and chat
+        // when deciding whether to rebuild the queue, but include voter names.
+        const qSig = JSON.stringify(members.map(m => [
+            m.name, (m.adds || []).map(a => [a.id, a.ts]), m.removed, m.votes,
+        ]));
         if (qSig !== sigQueue.current) {
+            const removed = new Set(members.flatMap(m => m.removed || []));
+            const votes = new Map<string, string[]>();
+            const byId = new Map<string, { row: JamTrack; ts: number }>();
+            for (const member of members) {
+                for (const id of new Set(member.votes || [])) {
+                    const voters = votes.get(id);
+                    if (voters) voters.push(member.name);
+                    else votes.set(id, [member.name]);
+                }
+                for (const add of member.adds || []) {
+                    if (removed.has(add.id) || byId.has(add.id)) continue;
+                    byId.set(add.id, { ts: add.ts, row: {
+                        id: add.id, track: add.track, addedBy: member.name, votes: 0, voters: [],
+                    } });
+                }
+            }
+            const entries = [...byId.values()];
+            for (const { row } of entries) {
+                row.voters = votes.get(row.id) ?? [];
+                row.votes = row.voters.length;
+            }
+            entries.sort((a, b) => b.row.votes - a.row.votes || a.ts - b.ts);
+            const jamTracks = entries.map(entry => entry.row);
             sigQueue.current = qSig;
+            queueRef.current = jamTracks;
             setQueue(jamTracks);
         }
 
@@ -291,6 +317,9 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         // ── shared playback: the host is the DJ; everyone sees the same Now Playing ──
         const host = members.find(m => m.isHost);
         const hp = host?.playback;
+        // Host writes can finish out of order. A late loading snapshot must
+        // not rewind an already playing listener or restore the previous song.
+        if (!isHostRef.current && hp && hostPosRef.current && hp.ts < hostPosRef.current.at) return;
         const np: NowPlaying | null = hp?.track ? { track: hp.track, playing: hp.status === 'playing' } : null;
         const previous = nowPlayingRef.current;
         const npSig = np ? `${np.track.id}:${np.playing}` : '';
@@ -316,11 +345,14 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
                 // Set the cooldown here as well so a poll and the timer cannot
                 // both launch the same track before React reports the change.
                 const needsTrack = !finishedThisTrack && !sameTrack(currentTrackRef.current, hp.track);
-                const canRequest = now - lastAutoSyncRef.current > 5000 || !sameTrack(lastRequestedTrackRef.current, hp.track);
+                const canRequest = !sameTrack(lastRequestedTrackRef.current, hp.track)
+                    || (!isBufferingRef.current && now - lastAutoSyncRef.current > 5000);
                 if (hp.status === 'playing' && (restarted || (needsTrack && canRequest))) {
-                    lastRequestedTrackRef.current = hp.track;
-                    lastAutoSyncRef.current = now;
-                    playTrackRef.current(hp.track, live > 2 ? live : 0);
+                    startFollower(hp.track, live);
+                } else if (hp.status === 'paused' && previous?.playing && isPlayingRef.current
+                    && sameTrack(currentTrackRef.current, previous.track) && !sameTrack(previous.track, hp.track)) {
+                    // The host switched tracks but the new audio isn't ready yet.
+                    togglePlayPauseRef.current();
                 }
             } else {
                 hostPosRef.current = null;
@@ -331,7 +363,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
                 }
             }
         }
-    }, []);
+    }, [startFollower]);
 
     // remember the most recent "other members" so optimistic local recompute keeps them
     const lastOthers = useRef<MemberData[]>([]);
@@ -377,7 +409,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         pollTimer.current = setInterval(pollAndRemember, POLL_MS);
         heartbeatTimer.current = setInterval(() => {
             // keep our row fresh; host also refreshes its play position
-            if (isHostRef.current && isPlayingRef.current && currentTrackRef.current) {
+            if (isHostRef.current && isPlayingRef.current && !isBufferingRef.current && currentTrackRef.current) {
                 me.current = {
                     ...me.current,
                     playback: {
@@ -488,25 +520,26 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     const prevSig = useRef<string | null>(null);
     useEffect(() => {
         if (!roomReadyRef.current || !isHostRef.current) return;
-        const sig = `${isPlaying ? 'playing' : 'paused'}:${currentTrack?.id ?? ''}`;
+        const playing = isPlaying && !isBuffering;
+        const sig = `${playing ? 'playing' : 'paused'}:${currentTrack?.id ?? ''}`;
         if (sig === prevSig.current) return;
         prevSig.current = sig;
         if (!currentTrack) return;
         me.current = {
             ...me.current,
             playback: {
-                status: isPlaying ? 'playing' : 'paused',
+                status: playing ? 'playing' : 'paused',
                 track: minTrack(currentTrack),
                 position_ms: Math.round(currentTimeRef.current * 1000),
                 ts: Date.now(),
             },
         };
         pushState();
-    }, [isPlaying, currentTrack, pushState, room?.slug]);
+    }, [isPlaying, isBuffering, currentTrack, pushState, room?.slug]);
 
     // ── Host: a seek (scrubbing the progress bar) is published straight away ──
     useEffect(() => {
-        if (!isPlaying || isBuffering) return;
+        if (!room?.isHost || !isPlaying || isBuffering) return;
         const publishSeek = () => {
             if (!roomReadyRef.current || !isHostRef.current) return;
             const pb = me.current.playback;
@@ -519,7 +552,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         };
         publishSeek();
         return playbackClock.subscribe(publishSeek);
-    }, [isPlaying, isBuffering, currentTrack, pushState]);
+    }, [room?.isHost, isPlaying, isBuffering, currentTrack, pushState]);
 
     // ── Followers: stay on the host's song, play state and position automatically ──
     const followsRoom = !!room && !room.isHost;
@@ -538,11 +571,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
                     const expected = hp && hp.trackId === np.track.id ? hp.pos + Math.max(0, now - hp.at) / 1000 : 0;
                     if (!sameTrack(currentTrackRef.current, np.track)) {
                         b = true;
-                        if (canAct) {
-                            lastAutoSyncRef.current = now;
-                            lastRequestedTrackRef.current = np.track;
-                            playTrackRef.current(np.track, expected > 2 ? expected : 0);
-                        }
+                        if (canAct && !isBufferingRef.current) startFollower(np.track, expected);
                     } else if (!isBufferingRef.current) {
                         if (!isPlayingRef.current) {
                             b = true;
@@ -561,7 +590,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             if (b !== behindRef.current) { behindRef.current = b; setBehind(b); }
         }, 1500);
         return () => clearInterval(id);
-    }, [followsRoom]);
+    }, [followsRoom, startFollower]);
 
     // ── Host (DJ) playback control: play the queue, advance on end / skip ──────
     const advanceQueue = useCallback((finished = false) => {
@@ -572,8 +601,8 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         const next = (queueRef.current || []).find(jt => jt.id !== playedId && !me.current.removed.includes(jt.id));
         if (next) {
             nowPlayingIdRef.current = next.id;
-            // set our broadcast playback immediately so everyone switches without waiting
-            me.current = { ...me.current, playback: { status: 'playing', track: minTrack(next.track), position_ms: 0, ts: Date.now() } };
+            // Announce the selection without running the room clock before onLoad.
+            me.current = { ...me.current, playback: { status: 'paused', track: minTrack(next.track), position_ms: 0, ts: Date.now() } };
             playTrackRef.current(next.track, 0);
         } else {
             nowPlayingIdRef.current = null;
@@ -592,7 +621,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         const jt = (queueRef.current || []).find(j => j.id === jamTrackId);
         if (!jt) return;
         nowPlayingIdRef.current = jamTrackId;
-        me.current = { ...me.current, playback: { status: 'playing', track: minTrack(jt.track), position_ms: 0, ts: Date.now() } };
+        me.current = { ...me.current, playback: { status: 'paused', track: minTrack(jt.track), position_ms: 0, ts: Date.now() } };
         playTrackRef.current(jt.track, 0);
         pushAndReflect();
     }, [pushAndReflect]);
@@ -612,8 +641,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         followerEndedRef.current = null;
         lastAutoSyncRef.current = Date.now();
         if (finished || !sameTrack(currentTrackRef.current, np.track)) {
-            lastRequestedTrackRef.current = np.track;
-            playTrackRef.current(np.track, live > 1 ? live : 0);
+            startFollower(np.track, live);
             if (!np.playing) togglePlayPauseRef.current();
         } else {
             seekRef.current(live > 1 ? live : 0);
@@ -621,7 +649,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
         }
         behindRef.current = false;
         setBehind(false);
-    }, []);
+    }, [startFollower]);
 
     // ── Register the track-end handler so the jam owns "what plays next" ───────
     const inRoom = !!room?.slug;
@@ -665,7 +693,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
             nowPlayingIdRef.current = first.id;
             me.current = {
                 ...me.current,
-                playback: { status: 'playing', track: first.track, position_ms: 0, ts: Date.now() },
+                playback: { status: 'paused', track: first.track, position_ms: 0, ts: Date.now() },
             };
             playTrackRef.current(first.track, 0);
         }

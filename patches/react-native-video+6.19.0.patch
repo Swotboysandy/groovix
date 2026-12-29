@@ -1,4 +1,4 @@
-diff --git b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java
+diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/AudioProcessorHooks.java
 new file mode 100644
 index 0000000..f2e66ca
 --- /dev/null
@@ -348,7 +348,7 @@ index e16ac96..52e5fa5 100644
              AudioManager audioManager = (AudioManager) themedReactContext.getSystemService(Context.AUDIO_SERVICE);
              boolean isSpeakerOutput = output == AudioOutput.SPEAKER;
              audioManager.setMode(
-diff --git b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java
+diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/RemoteControlHooks.java
 new file mode 100644
 index 0000000..a226bc8
 --- /dev/null
@@ -388,7 +388,7 @@ index 0000000..a226bc8
 +    private RemoteControlHooks() {}
 +}
 diff --git a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
-index 4760ea5..db483b5 100644
+index 4760ea5..d7d254e 100644
 --- a/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
 +++ b/node_modules/react-native-video/android/src/main/java/com/brentvatne/exoplayer/VideoPlaybackService.kt
 @@ -1,7 +1,6 @@
@@ -420,7 +420,7 @@ index 4760ea5..db483b5 100644
  import okhttp3.internal.immutableListOf
  
  class PlaybackServiceBinder(val service: VideoPlaybackService) : Binder()
-@@ -28,7 +30,39 @@ class PlaybackServiceBinder(val service: VideoPlaybackService) : Binder()
+@@ -28,7 +30,44 @@ class PlaybackServiceBinder(val service: VideoPlaybackService) : Binder()
  class VideoPlaybackService : MediaSessionService() {
      private var mediaSessionsList = mutableMapOf<ExoPlayer, MediaSession>()
      private var binder = PlaybackServiceBinder(this)
@@ -441,7 +441,12 @@ index 4760ea5..db483b5 100644
 +        running = this
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
 +            getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-+                NotificationChannel(NOTIFICATION_CHANEL_ID, NOTIFICATION_CHANEL_ID, NotificationManager.IMPORTANCE_LOW)
++                // Android keeps an existing channel's original importance across upgrades.
++                NotificationChannel(PLAYBACK_CHANNEL_ID, "Music playback", NotificationManager.IMPORTANCE_HIGH).apply {
++                    setSound(null, null)
++                    enableVibration(false)
++                    setShowBadge(false)
++                }
 +            )
 +        }
 +    }
@@ -461,7 +466,7 @@ index 4760ea5..db483b5 100644
  
      // Controls for Android 13+ - see buildNotification function
      private val commandSeekForward = SessionCommand(COMMAND.SEEK_FORWARD.stringValue, Bundle.EMPTY)
-@@ -50,35 +84,79 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -50,35 +89,79 @@ class VideoPlaybackService : MediaSessionService() {
  
      // Player Registry
  
@@ -552,7 +557,7 @@ index 4760ea5..db483b5 100644
      // Callbacks
  
      override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = null
-@@ -93,44 +171,31 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -93,44 +176,52 @@ class VideoPlaybackService : MediaSessionService() {
      }
  
      override fun onTaskRemoved(rootIntent: Intent?) {
@@ -597,19 +602,43 @@ index 4760ea5..db483b5 100644
 +        notificationManager.notify(PLAYBACK_NOTIFICATION_ID, notification)
      }
  
-     private fun buildNotification(session: MediaSession): Notification {
+-    private fun buildNotification(session: MediaSession): Notification {
 -        val returnToPlayer = Intent(this, sourceActivity ?: this.javaClass).apply {
 -            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-+        // Never wait on a remote artwork URL on the service's main thread.
-+        val artwork = session.player.mediaMetadata.artworkUri?.takeIf { it.scheme == "file" }?.let {
-+            runCatching { session.bitmapLoader.loadBitmap(it).get() }.getOrNull()
-         }
+-        }
++    private var coverUri: android.net.Uri? = null
++    private var coverBitmap: android.graphics.Bitmap? = null
++    private var coverRequest = 0
++
++    private fun notificationCover(session: MediaSession): android.graphics.Bitmap? {
++        val uri = session.player.mediaMetadata.artworkUri
++        if (uri == coverUri) return coverBitmap
++        val request = ++coverRequest
++        coverUri = uri
++        coverBitmap = null
++        if (uri == null) return null
++        val future = runCatching { session.bitmapLoader.loadBitmap(uri) }.getOrNull() ?: return null
++        future.addListener({
++            if (request == coverRequest) {
++                coverBitmap = runCatching { future.get() }.getOrNull()
++                if (coverBitmap != null) {
++                    mediaSessionsList.values.filter { it.player.mediaMetadata.artworkUri == uri }
++                        .forEach { createSessionNotification(it) }
++                }
++            }
++        }, java.util.concurrent.Executor { task -> mainHandler.post(task) })
++        return null
++    }
++
++    private fun buildNotification(session: MediaSession): Notification {
++        val artwork = notificationCover(session)
  
          /*
-@@ -138,13 +203,48 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -138,13 +229,50 @@ class VideoPlaybackService : MediaSessionService() {
           * On Android 12 and bellow we need to add controls manually
           */
          return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+-            NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
 +            val playerId = playerIdOf(session)
 +            fun actionIntent(action: COMMAND, requestCode: Int) = PendingIntent.getService(
 +                this,
@@ -621,7 +650,7 @@ index 4760ea5..db483b5 100644
 +                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
 +            )
 +
-             NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
++            NotificationCompat.Builder(this, PLAYBACK_CHANNEL_ID)
 +                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                  .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
 -                .setStyle(MediaStyleNotificationHelper.MediaStyle(session))
@@ -650,6 +679,8 @@ index 4760ea5..db483b5 100644
 +                .setContentText(session.player.mediaMetadata.description ?: session.player.mediaMetadata.artist)
 +                .setLargeIcon(artwork)
 +                .setContentIntent(openApp)
++                .setPriority(NotificationCompat.PRIORITY_HIGH)
++                .setOnlyAlertOnce(true)
 +                .setOngoing(RemoteControlHooks.playbackWanted)
                  .build()
          } else {
@@ -658,7 +689,15 @@ index 4760ea5..db483b5 100644
  
              // Action for COMMAND.SEEK_BACKWARD
              val seekBackwardIntent = Intent(this, VideoPlaybackService::class.java).apply {
-@@ -189,7 +289,7 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -182,14 +310,14 @@ class VideoPlaybackService : MediaSessionService() {
+                 PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+             )
+ 
+-            NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
++            NotificationCompat.Builder(this, PLAYBACK_CHANNEL_ID)
+                 // Show controls on lock screen even when user hides sensitive content.
+                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                 .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
                  // Add media control buttons that invoke intents in your media service
                  .addAction(androidx.media3.session.R.drawable.media3_icon_rewind, "Seek Backward", seekBackwardPendingIntent) // #0
                  .addAction(
@@ -667,7 +706,7 @@ index 4760ea5..db483b5 100644
                          androidx.media3.session.R.drawable.media3_icon_pause
                      } else {
                          androidx.media3.session.R.drawable.media3_icon_play
-@@ -200,82 +300,132 @@ class VideoPlaybackService : MediaSessionService() {
+@@ -200,84 +328,137 @@ class VideoPlaybackService : MediaSessionService() {
                  .addAction(androidx.media3.session.R.drawable.media3_icon_fast_forward, "Seek Forward", seekForwardPendingIntent) // #2
                  // Apply the media style template
                  .setStyle(MediaStyleNotificationHelper.MediaStyle(session).setShowActionsInCompactView(0, 1, 2))
@@ -679,6 +718,8 @@ index 4760ea5..db483b5 100644
 -                .setOngoing(true)
 +                .setContentIntent(openApp)
 +                .setLargeIcon(artwork)
++                .setPriority(NotificationCompat.PRIORITY_HIGH)
++                .setOnlyAlertOnce(true)
 +                .setOngoing(RemoteControlHooks.playbackWanted)
                  .build()
          }
@@ -744,7 +785,8 @@ index 4760ea5..db483b5 100644
 -            )
 -        }
 -
-         return NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
+-        return NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
++        return NotificationCompat.Builder(this, PLAYBACK_CHANNEL_ID)
              .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
 -            .setContentTitle(getString(R.string.media_playback_notification_title))
 -            .setContentText(getString(R.string.media_playback_notification_text))
@@ -752,6 +794,7 @@ index 4760ea5..db483b5 100644
 +            .setContentText("Loading…")
 +            .setContentIntent(openApp)
 +            .setOnlyAlertOnce(true)
++            .setPriority(NotificationCompat.PRIORITY_HIGH)
 +            .setOngoing(true)
 +            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
              .build()
@@ -844,9 +887,12 @@ index 4760ea5..db483b5 100644
 +        // The loading card and MediaStyle controls replace one another in place.
 +        private const val PLAYBACK_NOTIFICATION_ID = 9999
  
-         const val NOTIFICATION_CHANEL_ID = "RNVIDEO_SESSION_NOTIFICATION"
+-        const val NOTIFICATION_CHANEL_ID = "RNVIDEO_SESSION_NOTIFICATION"
++        const val PLAYBACK_CHANNEL_ID = "groovix_playback_v2"
  
-@@ -301,9 +451,10 @@ class VideoPlaybackService : MediaSessionService() {
+         enum class COMMAND(val stringValue: String) {
+             NONE("NONE"),
+@@ -301,9 +482,10 @@ class VideoPlaybackService : MediaSessionService() {
              // TODO: get somehow ControlsConfig here - for now hardcoded 10000ms
  
              when (command) {

@@ -35,7 +35,22 @@ const api = {
     searchTidalHost: async () => ({}),
 };
 
-test('Music ranking, lyrics and continuation survive parallel searches, duplicates and failures', async () => {
+test('direct TIDAL outranks earlier host and Music results in preview and submitted search', async () => {
+    const direct = Promise.withResolvers();
+    const search = loader({
+        './ytmusic': { searchMusic: async () => ({ ...empty(), tracks: [song(-2, 'Moon')] }), searchVideos: async () => [] },
+        '../api': { API: { ...api, searchTidalDirect: () => direct.promise, searchTidalHost: async () => ({ tracks: [song(4, 'Moon')] }) } },
+    })('src/services/search.ts');
+    const pending = search.searchWithPlaybackFallback('Moon', 'songs');
+    await new Promise(resolve => setImmediate(resolve));
+    direct.resolve([song(8, 'Moon')]);
+    const result = await pending;
+    assert.deepEqual(result.tracks.map(row => row.id), [8]);
+    assert.equal(search.searchRowID(result.tracks[0]), 'search-song-tidal-direct-8');
+    assert.deepEqual((await search.searchPreview('Moon')).tracks.map(row => row.id), [8]);
+});
+
+test('TIDAL priority, lyrics and continuation survive parallel searches, duplicates and failures', async () => {
     const calls = [];
     const updates = [];
     const late = Promise.withResolvers();
@@ -60,16 +75,17 @@ test('Music ranking, lyrics and continuation survive parallel searches, duplicat
         updates.push(page.tracks.map(t => t.id));
         first.resolve(page);
     });
-    assert.equal((await first.promise).continuation, 'more');
+    assert.equal((await first.promise).tracks[0].id, 9);
     assert.deepEqual(new Set(calls), new Set(['all', 'songs', 'videos', 'qobuz', 'rhythmax', 'saavn', 'hifi', 'monochrome']));
     const count = calls.length;
     const next = await search.searchWithPlaybackFallback('Sunrise', 'songs', 'more');
     assert.deepEqual(calls.slice(count), ['more']);
     late.resolve([{ ...song(10, 'Sunrise Remix'), source: 'qobuz' }]);
     const final = await pending;
-    assert.deepEqual(final.tracks.map(t => t.id), [-2, -1, -4, 10]);
+    assert.deepEqual(final.tracks.map(t => t.id), [9, -2, -4, 10]);
+    assert.equal(final.continuation, 'more');
     for (const ids of updates) assert.deepEqual(ids, final.tracks.slice(0, ids.length).map(t => t.id));
-    assert.deepEqual(search.appendSearchRows(final.tracks, next.tracks).map(t => t.id), [-2, -1, -4, 10, -5]);
+    assert.deepEqual(search.appendSearchRows(final.tracks, next.tracks).map(t => t.id), [9, -2, -4, 10, -5]);
     await search.searchWithPlaybackFallback(' sunrise ', 'songs');
     assert.equal(calls.filter(name => name === 'qobuz').length, 1);
     assert.equal(calls.filter(name => name === 'rhythmax').length, 2);
@@ -147,12 +163,12 @@ test('on Music failure popular or co-credited releases beat unknown exact titles
     await settled();
     t.mock.timers.tick(1199);
     await settled();
-    assert.equal(updates.length, 0);
+    assert.deepEqual(updates.map(page => page.tracks[0].id), [5]);
     t.mock.timers.tick(1);
     const final = await result;
     assert.equal(final.provider, 'playback');
     assert.deepEqual(final.tracks.map(row => row.id), [5, 4, -1, 2, 3]);
-    assert.deepEqual(updates, [final]);
+    assert.equal(updates.at(-1), final);
 });
 
 test('a stalled source expires independently and cannot publish after the deadline', { timeout: 3000 }, async () => {
@@ -333,4 +349,107 @@ test('liked imports follow renames and deletion without storing another copy of 
     assert.deepEqual((await store.importedSongs(item.id)).map(row => row.id), [7]);
     imports = [];
     assert.deepEqual((await store.getLikedReleases()).likedPlaylists, []);
+});
+
+test('indexed merge preserves identity, prefix matches in either order, and live variants', () => {
+    const { appendSearchRows } = loader({ '../api': { API: api }, './ytmusic': {} })('src/services/search.ts');
+    for (const titles of [['Moon', 'Moon Audio'], ['Moon Audio', 'Moon']]) {
+        const original = { ...song(1, titles[0]), isrc: 'ABC' };
+        const input = [song(-1, titles[1]), song(-2, 'Moon Live'), { ...song(3, 'Other'), isrc: 'abc' },
+            song(4, 'Moon', 'Other Artist'), song(1, 'Renamed'), song(-2, 'Renamed upload')];
+        assert.deepEqual(appendSearchRows([original], input).map(t => t.id), [1, -2, 4]);
+    }
+});
+
+test('shared search survives one cancelled consumer and stops after the last', async () => {
+    const signals = [];
+    const search = loader({ '../api': { API: api }, './ytmusic': {
+        searchMusic: (_, __, ___, signal) => new Promise((resolve, reject) => {
+            signals.push(signal);
+            signal.addEventListener('abort', () => reject(Error('cancelled')));
+        }),
+    } })('src/services/search.ts');
+    const a = new AbortController(), b = new AbortController();
+    const one = search.searchYouTube('Moon', 'all', a.signal);
+    const two = search.searchYouTube('Moon', 'all', b.signal);
+    a.abort();
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0].aborted, false);
+    b.abort();
+    await Promise.all([assert.rejects(one), assert.rejects(two)]);
+    assert.equal(signals[0].aborted, true);
+});
+
+test('history migrates once, rotates at 20k, caches Replay and only rewrites one page', async () => {
+    const key = 'groovix_play_history_v1';
+    const entries = Array.from({ length: 20000 }, (_, i) => ({
+        id: i < 2 ? 1 : 2, title: 'Old', artist: 'Artist', at: i, ms: 30000, play: true,
+    }));
+    const data = { [key]: JSON.stringify(entries) };
+    let writes, reads = 0;
+    const storage = {
+        getItem: async k => data[k] ?? null,
+        getMany: async keys => { reads++; return Object.fromEntries(keys.map(k => [k, data[k]])); },
+        setMany: async values => { writes = values; Object.assign(data, values); },
+    };
+    const log = loader({ '@react-native-async-storage/async-storage': storage })('src/store/playHistory.ts');
+    await log.recordListening(song(3, 'New'), Date.now(), 35000);
+    const first = await log.replaySummary('ALL_TIME');
+    assert.equal(first.totalPlays, 20000);
+    assert.equal(first.distinctSongs, 3);
+    assert.equal(await log.replaySummary('ALL_TIME'), first);
+    assert.equal(reads, 1);
+    await log.recordListening(song(3, 'New'), Date.now(), 35000);
+    assert.equal(Object.keys(writes).length, 2);
+    assert.equal(JSON.parse(writes[key + '_page_0']).length, 200);
+    const second = await log.replaySummary('ALL_TIME');
+    assert.equal(second.distinctSongs, 2);
+    assert.equal(second.totalMs, 20000 * 30000 + 10000);
+});
+
+test('download listing reuses unchanged metadata and resolves covers from directory entries', async () => {
+    let reads = 0, probes = 0, active = 0, peak = 0;
+    const files = Array.from({ length: 250 }, (_, i) => ['mp3', 'json', 'jpg'].map(ext => ({
+        name: i + '.' + ext, path: '/downloads/' + i + '.' + ext, size: 42,
+        mtime: new Date(12345), isFile: () => true,
+    }))).flat();
+    const fsMock = {
+        DocumentDirectoryPath: '/docs', DownloadDirectoryPath: '/downloads',
+        exists: async path => { if (path.endsWith('.jpg')) probes++; return true; },
+        readDir: async path => path === '/downloads' ? files : [],
+        readFile: async () => {
+            reads++; peak = Math.max(peak, ++active);
+            await settled(); active--;
+            return '{"artist":"Example"}';
+        },
+    };
+    const { listDownloadedTracks } = loader({
+        'react-native-fs': fsMock, '@react-native-community/netinfo': {}, '../store/preferences': {}, '../api': {},
+    })('src/services/downloads.ts');
+    const rows = await listDownloadedTracks();
+    assert.equal(rows.length, 250);
+    assert.ok(rows.every(row => row.coverPath && row.artist === 'Example'));
+    assert.equal(peak, 4);
+    await listDownloadedTracks();
+    assert.equal(reads, 250);
+    assert.equal(probes, 0);
+    files[1].mtime = new Date(23456);
+    await listDownloadedTracks();
+    assert.equal(reads, 251);
+});
+
+test('Explore reuses active mood requests and evicts old pages', async () => {
+    let requests = 0;
+    const yt = loader({ '../api': { API: {} } }, async () => {
+        requests++;
+        return Response.json({});
+    })('src/services/ytmusic.ts');
+    const page = n => yt.moodPlaylists({ params: String(n), browseId: 'test' });
+    await Promise.all([page(0), page(0)]);
+    assert.equal(requests, 1);
+    for (let i = 1; i <= 12; i++) await page(i);
+    await page(12);
+    assert.equal(requests, 13);
+    await page(0);
+    assert.equal(requests, 14);
 });

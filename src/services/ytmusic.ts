@@ -20,12 +20,15 @@ export type YtShelf =
     | { title: string; kind: 'songs'; items: YtSong[] }
     | { title: string; kind: 'albums'; items: YtAlbum[] };
 
-async function post(endpoint: string, body: Record<string, unknown>, videos = false): Promise<any> {
+async function post(endpoint: string, body: Record<string, unknown>, videos = false, signal?: AbortSignal): Promise<any> {
     const base = videos ? 'https://www.youtube.com/youtubei/v1' : MUSIC_BASE;
     const origin = videos ? 'https://www.youtube.com' : 'https://music.youtube.com';
     const version = videos ? '2.20250101.00.00' : WEB_REMIX_VERSION;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    if (signal?.aborted) throw new Error('Search cancelled');
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort);
+    const timer = setTimeout(abort, TIMEOUT_MS);
     try {
         const response = await fetch(`${base}/${endpoint}${endpoint.includes('?') ? '&' : '?'}prettyPrint=false`, {
             method: 'POST',
@@ -47,6 +50,7 @@ async function post(endpoint: string, body: Record<string, unknown>, videos = fa
         return await response.json();
     } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
     }
 }
 
@@ -295,15 +299,15 @@ export function parseMusicSearch(response: any): MusicSearchPage {
     return page;
 }
 
-export async function searchMusic(query: string, category: SearchCategory = 'all', continuation?: string): Promise<MusicSearchPage> {
+export async function searchMusic(query: string, category: SearchCategory = 'all', continuation?: string, signal?: AbortSignal): Promise<MusicSearchPage> {
     if (!query.trim() && !continuation) return parseMusicSearch({});
     return parseMusicSearch(await post('search', continuation ? { continuation }
-        : { query: query.trim(), ...(SEARCH_FILTERS[category] ? { params: SEARCH_FILTERS[category] } : {}) }));
+        : { query: query.trim(), ...(SEARCH_FILTERS[category] ? { params: SEARCH_FILTERS[category] } : {}) }, false, signal));
 }
 
 /** Ordinary YouTube uploads, separate from the Music client's audio-only rows. */
-export async function searchVideos(query: string): Promise<Track[]> {
-    const response = await post('search', { query: query.trim(), params: 'EgIQAQ==' }, true);
+export async function searchVideos(query: string, signal?: AbortSignal): Promise<Track[]> {
+    const response = await post('search', { query: query.trim(), params: 'EgIQAQ==' }, true, signal);
     const sections = response?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents ?? [];
     const tracks: Track[] = [];
     for (const section of sections) {
@@ -346,8 +350,8 @@ function collectRenderers(root: any, name: string, out: any[] = []): any[] {
 }
 
 /** searchSuggestions(): YouTube Music's completions for the typed text. */
-export async function searchSuggestions(input: string): Promise<string[]> {
-    const response = await post('music/get_search_suggestions', { input });
+export async function searchSuggestions(input: string, signal?: AbortSignal): Promise<string[]> {
+    const response = await post('music/get_search_suggestions', { input }, false, signal);
     const queries = collectRenderers(response, 'searchSuggestionRenderer')
         .map(renderer => renderer?.navigationEndpoint?.searchEndpoint?.query || runsText(renderer?.suggestion))
         .filter((query: string) => query && query.trim());
@@ -442,7 +446,13 @@ export function moodPlaylists(mood: Pick<YtMood, 'browseId' | 'params'>): Promis
             }
             return shelves;
         });
-        pending.catch(() => moodPages.delete(mood.params));
+        moodPages.set(mood.params, pending);
+        pending.catch(() => {
+            if (moodPages.get(mood.params) === pending) moodPages.delete(mood.params);
+        });
+        if (moodPages.size > 12) moodPages.delete(moodPages.keys().next().value!);
+    } else {
+        moodPages.delete(mood.params);
         moodPages.set(mood.params, pending);
     }
     return pending;

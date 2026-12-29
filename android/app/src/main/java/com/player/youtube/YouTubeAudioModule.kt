@@ -17,6 +17,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * YouTube audio on the phone itself, the way BitChord does it: NewPipe
@@ -29,19 +30,39 @@ class YouTubeAudioModule(context: ReactApplicationContext) : ReactContextBaseJav
 
     private val worker = Executors.newSingleThreadExecutor()
 
+    // Keep extraction serialized. New selections supersede stale work at the
+    // next safe boundary, without clearing a cache while another job uses it.
+    private val selection = AtomicLong()
+    private val speculative = AtomicLong()
+
     @ReactMethod
     fun resolve(videoId: String, promise: Promise) {
+        val ticket = selection.incrementAndGet()
+        enqueue(videoId, promise) { selection.get() == ticket }
+    }
+
+    @ReactMethod
+    fun prefetch(videoId: String, promise: Promise) {
+        val current = selection.get()
+        val ticket = speculative.incrementAndGet()
+        enqueue(videoId, promise) { selection.get() == current && speculative.get() == ticket }
+    }
+
+    private fun enqueue(videoId: String, promise: Promise, active: () -> Boolean) {
         worker.execute {
+            if (!active()) { promise.resolve(null); return@execute }
             try {
                 ensureInit()
                 var info = fetchInfo(videoId)
-                var audio = firstPlayable(info)
+                var audio = firstPlayable(info, active)
+                if (!active()) { promise.resolve(null); return@execute }
                 if (audio == null) {
                     // Every link was refused (403): the cached YouTube player code
                     // is out of date. Drop it and ask for fresh links once.
                     YoutubeJavaScriptPlayerManager.clearAllCaches()
                     info = fetchInfo(videoId)
-                    audio = firstPlayable(info)
+                    audio = firstPlayable(info, active)
+                    if (!active()) { promise.resolve(null); return@execute }
                 }
                 if (audio == null) { promise.reject("NO_AUDIO", "No audio stream for $videoId"); return@execute }
                 val map = Arguments.createMap()
@@ -60,11 +81,11 @@ class YouTubeAudioModule(context: ReactApplicationContext) : ReactContextBaseJav
         StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
 
     /** ExoPlayer plays both; prefer M4A/AAC, then the highest bitrate, skipping links YouTube refuses. */
-    private fun firstPlayable(info: StreamInfo): AudioStream? = info.audioStreams
+    private fun firstPlayable(info: StreamInfo, active: () -> Boolean): AudioStream? = info.audioStreams
         .filter { !it.content.isNullOrEmpty() && it.isUrl }
         .sortedWith(compareByDescending<AudioStream> { it.format?.name == "M4A" }.thenByDescending { it.averageBitrate })
         .take(3)
-        .firstOrNull { opens(it.content) }
+        .firstOrNull { active() && opens(it.content) }
 
     /** Asks for the first bytes only. A slow network is left for the player to judge. */
     private fun opens(url: String): Boolean = try {

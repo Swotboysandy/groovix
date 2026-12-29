@@ -5,7 +5,7 @@ import type { Track } from '../types';
 import { createSerialTaskQueue } from '../services/asyncTools';
 
 const KEY = 'groovix_play_history_v1';
-/** Enough for years of listening while staying a single small JSON blob. */
+const PAGE_SIZE = 200;
 const MAX_ENTRIES = 20000;
 /** Groovix counts a play once 30 seconds have actually been heard. */
 export const PLAY_THRESHOLD_MS = 30_000;
@@ -49,22 +49,33 @@ export type ReplaySummary = {
 
 const serialize = createSerialTaskQueue();
 
+// A fixed-size ring. One append replaces just the cursor and one page.
+type Cursor = { next: number; count: number };
+const pageKey = (page: number) => KEY + '_page_' + page;
+let cached: { period: ReplayPeriod; from: number; summary: ReplaySummary } | undefined;
+
+export function invalidateReplay() { cached = undefined; }
+
+async function history(): Promise<Cursor | PlayEntry[]> {
+    const raw = await AsyncStorage.getItem(KEY);
+    return raw ? JSON.parse(raw) : [];
+}
+
 async function readAll(): Promise<PlayEntry[]> {
-    try {
-        const raw = await AsyncStorage.getItem(KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-    } catch {
-        return [];
-    }
+    const state = await history();
+    if (Array.isArray(state)) return state;
+    const keys = Array.from({ length: Math.ceil(state.count / PAGE_SIZE) }, (_, i) => pageKey(i));
+    const pages = await AsyncStorage.getMany(keys);
+    const entries = keys.flatMap(key => JSON.parse(pages[key] ?? '[]') as PlayEntry[]);
+    return state.count < MAX_ENTRIES ? entries : entries.slice(state.next).concat(entries.slice(0, state.next));
 }
 
 /** Records one listening session; anything under a second is noise. */
 export function recordListening(track: Track, startedAt: number, listenedMs: number): Promise<void> {
     if (listenedMs < 1000 || !track?.id) return Promise.resolve();
     return serialize(async () => {
-        const entries = await readAll();
-        entries.push({
+        const state = await history();
+        const entry: PlayEntry = {
             id: track.id,
             title: track.title,
             artist: track.artist?.name || '',
@@ -75,8 +86,26 @@ export function recordListening(track: Track, startedAt: number, listenedMs: num
             at: startedAt,
             ms: Math.round(listenedMs),
             play: listenedMs >= PLAY_THRESHOLD_MS,
-        });
-        await AsyncStorage.setItem(KEY, JSON.stringify(entries.slice(-MAX_ENTRIES)));
+        };
+        const writes: Record<string, string> = {};
+        let cursor: Cursor;
+        if (Array.isArray(state)) {
+            // Migrate v1 once, retaining the same backup key prefix and ordering.
+            const entries = [...state, entry].slice(-MAX_ENTRIES);
+            for (let i = 0; i < entries.length; i += PAGE_SIZE) {
+                writes[pageKey(i / PAGE_SIZE)] = JSON.stringify(entries.slice(i, i + PAGE_SIZE));
+            }
+            cursor = { count: entries.length, next: entries.length % MAX_ENTRIES };
+        } else {
+            const key = pageKey(Math.floor(state.next / PAGE_SIZE));
+            const page: PlayEntry[] = JSON.parse(await AsyncStorage.getItem(key) ?? '[]');
+            page[state.next % PAGE_SIZE] = entry;
+            writes[key] = JSON.stringify(page);
+            cursor = { count: Math.min(MAX_ENTRIES, state.count + 1), next: (state.next + 1) % MAX_ENTRIES };
+        }
+        writes[KEY] = JSON.stringify(cursor);
+        await AsyncStorage.setMany(writes);
+        invalidateReplay();
     });
 }
 
@@ -108,8 +137,16 @@ function rank<T extends RankedEntry>(map: Map<string, T>): T[] {
 }
 
 export async function replaySummary(period: ReplayPeriod): Promise<ReplaySummary> {
-    const all = await readAll();
-    const from = periodStart(period);
+    return serialize(async () => {
+        const from = periodStart(period);
+        if (cached?.period === period && cached.from === from) return cached.summary;
+        const summary = summarize(await readAll(), period, from);
+        cached = { period, from, summary };
+        return summary;
+    });
+}
+
+function summarize(all: PlayEntry[], period: ReplayPeriod, from: number): ReplaySummary {
     const entries = all.filter(entry => entry.at >= from);
     const songs = new Map<string, RankedEntry & { track: Track }>();
     const artists = new Map<string, RankedEntry>();

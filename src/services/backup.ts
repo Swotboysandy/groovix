@@ -1,6 +1,7 @@
 // Export / import: every Groovix setting and the listening history as one JSON
 // file in the phone's Downloads folder.
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { invalidateReplay } from '../store/playHistory';
 import RNFS from 'react-native-fs';
 
 const FILE_NAME = 'groovix-backup.json';
@@ -34,5 +35,6 @@ export async function importData(): Promise<number> {
     const obsolete = existing.filter(key => !restored.has(key));
     await AsyncStorage.setMany(Object.fromEntries(pairs));
     if (obsolete.length) await AsyncStorage.removeMany(obsolete);
+    invalidateReplay();
     return pairs.length;
 }

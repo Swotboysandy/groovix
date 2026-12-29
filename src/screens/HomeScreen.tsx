@@ -178,7 +178,7 @@ export default function HomeScreen({ navigation }: any) {
         setShelves(shelvesRef.current);
     }, []);
 
-    // Home first, then New releases and Explore, each painted as soon as it lands.
+    // Append ready shelves without moving earlier results or waiting for a slower feed.
     const loadHome = useCallback(async () => {
         const gen = ++generation.current;
         continuation.current = null;
@@ -197,8 +197,7 @@ export default function HomeScreen({ navigation }: any) {
             publish(gen, toShelves(feed.shelves, 'home'));
         }).finally(settle);
         const homeSettled = homePage.catch(() => {});
-        const supplements = HOME_SUPPLEMENT_BROWSE_IDS.map(browseId => homeSupplement(browseId).then(async list => {
-            await homeSettled;
+        const supplements = HOME_SUPPLEMENT_BROWSE_IDS.map(browseId => homeSupplement(browseId).then(list => {
             if (gen === generation.current) publish(gen, toShelves(list, browseId));
         }).finally(settle));
         const supplementsSettled = Promise.allSettled(supplements);
@@ -206,17 +205,13 @@ export default function HomeScreen({ navigation }: any) {
         const personal = currentYouTubeUser().then(async user => {
             if (!user?.youtube || gen !== generation.current) return;
             const [likes, artists] = await Promise.all([likedTracks().catch(() => []), subscribedArtists().catch(() => [])]);
-            await homeSettled;
-            // When the primary feed has no hero, give public supplements the
-            // first chance to supply it before showing account shelves.
-            if (!freshFeed.current || !shelvesRef.current.some(shelf => shelf.tracks?.length)) await supplementsSettled;
             if (gen !== generation.current) return;
             if (likes.length >= MIN_SHELF_ITEMS) publish(gen, [{ key: 'yt-liked', title: 'Liked on YouTube', tracks: likes.slice(0, SHELF_ITEMS) }]);
             const fromArtists = await mapConcurrent(artists.slice(0, 6), 3, name => API.search(name).then(found => found.slice(0, 3)).catch(() => [] as Track[]));
             const tracks = uniqueTracks(fromArtists.flat());
             if (tracks.length >= MIN_SHELF_ITEMS) publish(gen, [{ key: 'yt-subs', title: 'From your subscriptions', tracks }]);
         }).catch(() => {});
-        await Promise.all([homeSettled, supplementsSettled, personal]);
+        await Promise.all([homeSettled, supplementsSettled]);
         if (gen !== generation.current) return;
         // YouTube Music gave nothing playable (blocked on this network, or no
         // matches): fill Home from the catalogue's own charts and searches.
@@ -234,8 +229,10 @@ export default function HomeScreen({ navigation }: any) {
                 return tracks.length >= MIN_SHELF_ITEMS ? [{ key: `fallback-${index}`, title: titles[index], tracks }] : [];
             });
             publish(gen, incoming);
-            if (!freshFeed.current) setFailed(true);
         }
+        await personal;
+        if (gen !== generation.current) return;
+        if (!freshFeed.current) setFailed(true);
         if (freshFeed.current) AsyncStorage.setItem(HOME_CACHE_KEY, JSON.stringify(shelvesRef.current)).catch(() => {});
         setPending(0);
         setRefreshing(false);

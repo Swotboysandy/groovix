@@ -28,6 +28,16 @@ function mix(hex: string, target: number, amount: number): string {
 }
 
 const artworkCache = new Map<string, string>();
+const waitingArtwork = new Set<() => void>();
+let loadingArtwork = 0;
+
+function pumpArtwork() {
+    while (loadingArtwork < 3 && waitingArtwork.size) {
+        const next = waitingArtwork.values().next().value!;
+        waitingArtwork.delete(next);
+        next();
+    }
+}
 
 // MoodGenreSleeve: the mood's stripe colour, then its lead playlist's
 // cover washed in the same colour.
@@ -36,13 +46,23 @@ const MoodGenreSleeve = React.memo(function MoodGenreSleeve({ item, width }: { i
     useEffect(() => {
         if (art) return;
         let live = true;
-        moodPlaylists(item).then(shelves => {
-            const url = shelves[0]?.items[0]?.thumbnail;
-            if (!url) return;
-            artworkCache.set(item.params, url);
-            if (live) setArt(url);
-        }).catch(() => {});
-        return () => { live = false; };
+        const load = () => {
+            const known = artworkCache.get(item.params);
+            if (known) { setArt(known); return; }
+            loadingArtwork++;
+            moodPlaylists(item).then(shelves => {
+                const url = shelves[0]?.items[0]?.thumbnail;
+                if (!url) return;
+                artworkCache.set(item.params, url);
+                if (live) setArt(url);
+            }).catch(() => {}).finally(() => {
+                loadingArtwork--;
+                pumpArtwork();
+            });
+        };
+        waitingArtwork.add(load);
+        pumpArtwork();
+        return () => { live = false; waitingArtwork.delete(load); };
     }, [art, item]);
     return (
         <View style={[styles.sleeve, { width, height: width / MOOD_CARD_ASPECT, backgroundColor: mix(item.color, 0, 0.32) }]}>

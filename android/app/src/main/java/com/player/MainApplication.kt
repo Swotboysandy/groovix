@@ -39,6 +39,7 @@ class MainApplication : Application(), ReactApplication {
 
   override fun onCreate() {
     super.onCreate()
+    UpdateJob.schedule(this)
     // Every player's audio sink runs through the shared equaliser.
     AudioProcessorHooks.processors = arrayOf(EqualizerProcessor.shared)
     // Next / Previous from the notification, lock screen or headphones go to the app's queue.

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
     View, Text, StyleSheet, TouchableOpacity, ScrollView,
@@ -167,8 +167,9 @@ export default function ProfileScreen({ navigation, route }: any) {
         if (playableIndex >= 0) playPlaylist(playable, playableIndex);
     };
 
+    const downloadedNames = useMemo(() => new Set(downloads.map(file => file.name.toLowerCase())), [downloads]);
     const isTrackDownloaded = (track: ImportedPlaylist['tracks'][number]) =>
-        Boolean(track.resolved && downloads.some(file => file.name.toLowerCase() === downloadBaseName(track.resolved!).toLowerCase()));
+        Boolean(track.resolved && downloadedNames.has(downloadBaseName(track.resolved).toLowerCase()));
 
     const downloadPlaylist = async (playlist: ImportedPlaylist) => {
         if (playlistDownload?.status === 'downloading') return;
@@ -471,9 +472,16 @@ export default function ProfileScreen({ navigation, route }: any) {
             )}
 
             {activeTab === 'playlists' && (
-                <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={s.playlistContent}>
-                    {selectedPlaylist ? (
-                        <View>
+                selectedPlaylist ? (
+                    <FlatList
+                        key={selectedPlaylist.id}
+                        showsVerticalScrollIndicator={false}
+                        keyboardShouldPersistTaps="handled"
+                        contentContainerStyle={s.playlistContent}
+                        data={selectedPlaylist.tracks}
+                        windowSize={5}
+                        keyExtractor={(track, index) => (track.resolved?.id ?? track.title) + '-' + index}
+                        ListHeaderComponent={<>
                             <View style={s.playlistHero}>
                                 {selectedPlaylist.cover ? <Image source={{ uri: selectedPlaylist.cover }} style={s.playlistHeroCover} /> : <View style={[s.playlistHeroCover, s.playlistCoverFallback]}><Icon name="playlist-music" size={58} color="#fff" /></View>}
                                 <View style={s.playlistTitleRow}>
@@ -510,8 +518,9 @@ export default function ProfileScreen({ navigation, route }: any) {
                                     <Text style={[s.downloadCount, { color: colors.textMuted }]}>{playlistDownload.completed} completed{playlistDownload.failed ? ` · ${playlistDownload.failed} failed` : ''} · {playlistDownload.total} total</Text>
                                 </View>
                             )}
+                        </>}
+                        renderItem={({ item: track, index }) => (
                             <View style={s.playlistTracks}>
-                                {selectedPlaylist.tracks.map((track, index) => (
                                     <TouchableOpacity key={`${selectedPlaylist.id}-${track.resolved?.id || `${track.title}-${track.artist}`}-${index}`} style={s.importedTrack} onPress={() => track.resolved && playImported(selectedPlaylist, index)} disabled={!track.resolved} activeOpacity={0.7}>
                                         {track.resolved?.album?.cover ? <Image source={{ uri: API.getCoverUrl(track.resolved.album.cover, 160) }} style={[s.importedTrackArt, { backgroundColor: colors.surface }]} /> : <View style={[s.importedTrackArt, s.importedTrackNoArt, { backgroundColor: colors.surface }]}><Ionicons name="musical-notes" size={20} color={colors.textMuted} /></View>}
                                         <View style={{ flex: 1 }}>
@@ -523,11 +532,12 @@ export default function ProfileScreen({ navigation, route }: any) {
                                                 : track.resolved && trackDownloads[String(track.resolved.id)]?.status === 'failed' ? <Ionicons name="alert-circle-outline" size={18} color="#FF5A67" />
                                                     : <Ionicons name={track.resolved ? 'play-outline' : 'remove-outline'} size={18} color={colors.textMuted} />}
                                     </TouchableOpacity>
-                                ))}
                             </View>
-                            <Button label="Delete from this phone" icon="trash-outline" variant="danger" size="medium" onPress={() => removeImported(selectedPlaylist)} style={s.deletePlaylist} />
-                        </View>
-                    ) : <>
+                        )}
+                        ListFooterComponentStyle={{ paddingTop: 8 }}
+                        ListFooterComponent={<Button label="Delete from this phone" icon="trash-outline" variant="danger" size="medium" onPress={() => removeImported(selectedPlaylist)} style={s.deletePlaylist} />}
+                    />
+                ) : <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" contentContainerStyle={s.playlistContent}>
                         <View style={s.playlistSectionHeader}>
                             <View>
                                 <Text style={[s.playlistSectionTitle, { color: colors.text }]}>Your playlists</Text>
@@ -548,7 +558,6 @@ export default function ProfileScreen({ navigation, route }: any) {
                                 <Text style={[s.playlistTileMeta, { color: colors.textMuted }]} numberOfLines={1}>{playlist.tracks.length} songs · {playlist.platform.charAt(0).toUpperCase() + playlist.platform.slice(1)}</Text>
                             </TouchableOpacity>
                         ))}</View>}
-                    </>}
                 </ScrollView>
             )}
 
@@ -808,7 +817,7 @@ const s = StyleSheet.create({
     playlistProgressTrack: { height: 6, borderRadius: 3, marginTop: 13, overflow: 'hidden' },
     playlistProgressFill: { height: '100%', borderRadius: 3 },
     downloadCount: { fontFamily: 'SFProDisplay-Medium', fontSize: 11, marginTop: 8 },
-    playlistTracks: { paddingHorizontal: PAGE_GUTTER, paddingBottom: 8 },
+    playlistTracks: { paddingHorizontal: PAGE_GUTTER },
     importedTrack: { minHeight: 64, flexDirection: 'row', alignItems: 'center', gap: 11 },
     importedTrackArt: { width: 48, height: 48, borderRadius: 8 },
     importedTrackNoArt: { alignItems: 'center', justifyContent: 'center' },

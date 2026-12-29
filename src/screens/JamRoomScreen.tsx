@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Image, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
+import { FlatList, Image, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 import { API } from '../api';
@@ -95,7 +95,9 @@ export default function JamRoomScreen() {
 
     return (
         <View style={[styles.screen, { backgroundColor: c.background, paddingTop: insets.top }]}>
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}>
+            <FlatList data={sortedQueue} keyExtractor={item => item.id} windowSize={5}
+                showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}
+                ListHeaderComponent={<>
                 <View style={styles.header}>
                     <View style={styles.headerCopy}>
                         <Text style={[GX_TYPE.displayLarge, { color: c.onBackground }]}>Jam</Text>
@@ -167,7 +169,8 @@ export default function JamRoomScreen() {
                     <Text style={[GX_TYPE.headlineMedium, { color: c.onBackground }]}>Queue</Text>
                     <Button label="Add songs" icon="add" variant={sortedQueue.length || nowPlaying ? 'secondary' : 'primary'} size="medium" onPress={openAdd} />
                 </View>
-                {sortedQueue.length > 0 ? sortedQueue.map(item => (
+                </>}
+                renderItem={({ item }) => (
                     <QueueRow
                         key={item.id}
                         item={item}
@@ -179,10 +182,11 @@ export default function JamRoomScreen() {
                         onRemove={removeFromQueue}
                         c={c}
                     />
-                )) : <Text style={[GX_TYPE.bodyMedium, styles.emptyQueue, { color: c.onSurfaceVariant }]}>Anyone can add songs. The most voted plays next.</Text>}
+                )}
+                ListEmptyComponent={<Text style={[GX_TYPE.bodyMedium, styles.emptyQueue, { color: c.onSurfaceVariant }]}>Anyone can add songs. The most voted plays next.</Text>}
 
-                <Button label="Leave Jam" variant="danger" onPress={leave} style={styles.leave} />
-            </ScrollView>
+                ListFooterComponent={<Button label="Leave Jam" variant="danger" onPress={leave} style={styles.leave} />}
+            />
 
             <JamAddSongs visible={adding} onClose={() => setAdding(false)} queued={queued} onAdd={addToQueue} onPlayLiked={isHost ? addLikedToQueue : undefined} />
             <JamChat visible={chatting} onClose={() => setChatting(false)} messages={messages} myName={myName} onSend={sendChat} />

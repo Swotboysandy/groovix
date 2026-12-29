@@ -220,32 +220,7 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
     /** Posts "Update available" to the notification shade; tapping it opens Groovix. */
     @ReactMethod
     fun notifyUpdate(version: String, notes: String) {
-        val context = reactApplicationContext.applicationContext
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager?.getNotificationChannel(UPDATE_CHANNEL) == null) {
-                manager?.createNotificationChannel(
-                    NotificationChannel(UPDATE_CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                        description = "Tells you when a new version of Groovix is ready"
-                    }
-                )
-            }
-        }
-        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        } ?: return
-        val tap = PendingIntent.getActivity(context, 4242, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL)
-            .setSmallIcon(context.applicationInfo.icon)
-            .setContentTitle("Groovix $version is available")
-            .setContentText(notes.ifBlank { "Tap to update to the latest version." })
-            .setStyle(NotificationCompat.BigTextStyle().bigText(notes.ifBlank { "Tap to update to the latest version." }))
-            .setContentIntent(tap)
-            .setAutoCancel(true)
-            .build()
-        runCatching { NotificationManagerCompat.from(context).notify(UPDATE_NOTIFICATION_ID, notification) }
+        postUpdate(reactApplicationContext.applicationContext, version, notes)
     }
 
     @ReactMethod
@@ -294,5 +269,41 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
     companion object {
         private const val UPDATE_CHANNEL = "groovix_updates"
         private const val UPDATE_NOTIFICATION_ID = 4242
+
+        @Synchronized
+        fun postUpdate(context: Context, version: String, notes: String) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                if (manager?.getNotificationChannel(UPDATE_CHANNEL) == null) {
+                    manager?.createNotificationChannel(
+                        NotificationChannel(UPDATE_CHANNEL, "App updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                            description = "Tells you when a new version of Groovix is ready"
+                        }
+                    )
+                }
+            }
+            val notifications = NotificationManagerCompat.from(context)
+            if (!notifications.areNotificationsEnabled()) return
+            if (Build.VERSION.SDK_INT >= 26 && context.getSystemService(NotificationManager::class.java)
+                    ?.getNotificationChannel(UPDATE_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) return
+            val prefs = context.getSharedPreferences("app_updates", Context.MODE_PRIVATE)
+            if (prefs.getString("notified", null) == version) return
+            val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            } ?: return
+            val tap = PendingIntent.getActivity(context, 4242, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL)
+                .setSmallIcon(context.applicationInfo.icon)
+                .setContentTitle("Groovix $version is available")
+                .setContentText(notes.ifBlank { "Tap to update to the latest version." })
+                .setStyle(NotificationCompat.BigTextStyle().bigText(notes.ifBlank { "Tap to update to the latest version." }))
+                .setContentIntent(tap)
+                .setAutoCancel(true)
+                .build()
+            runCatching { notifications.notify(UPDATE_NOTIFICATION_ID, notification) }
+                .onSuccess { prefs.edit().putString("notified", version).apply() }
+        }
     }
 }

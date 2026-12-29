@@ -165,39 +165,41 @@ function stripSegments(text: string, words: StripWord[]) {
  */
 function SweptStripText({ text, words, time, playing, alpha }: { text: string; words: StripWord[]; time: number; playing: boolean; alpha: number }) {
     const segments = useMemo(() => stripSegments(text, words), [text, words]);
-    const boxes = useRef<{ x: number; w: number }[]>([]);
-    const edge = useSharedValue(0);
-    const clock = useRef({ time, at: Date.now() });
-    useEffect(() => { clock.current = { time, at: Date.now() }; }, [time]);
-
+    const boxes = useSharedValue<{ x: number; w: number }[]>([]);
+    const clock = useSharedValue(time);
     useEffect(() => {
-        let frame = 0;
-        const tick = () => {
-            const now = clock.current.time + (playing ? Math.min(0.5, (Date.now() - clock.current.at) / 1000) : 0);
-            let x = 0;
-            for (let i = 0; i < segments.length; i += 1) {
-                const box = boxes.current[i];
-                if (!box) break;
-                const seg = segments[i];
-                if (now < seg.start) break;
-                const fraction = Math.min(1, (now - seg.start) / Math.max(0.05, seg.end - seg.start));
-                x = box.x + box.w * fraction;
-                if (fraction < 1) break;
-            }
-            edge.value = x;
-            if (playing) frame = requestAnimationFrame(tick);
-        };
-        tick();
-        return () => cancelAnimationFrame(frame);
-    }, [playing, segments, edge, time]);
+        clock.value = time;
+        if (playing) clock.value = withTiming(time + 0.5, { duration: 500, easing: Easing.linear });
+        return () => cancelAnimation(clock);
+    }, [playing, time, clock]);
 
-    const clipStyle = useAnimatedStyle(() => ({ width: edge.value }));
+    const clipStyle = useAnimatedStyle(() => {
+        const now = clock.value;
+        const measured = boxes.value;
+        let width = 0;
+        for (let i = 0; i < segments.length; i++) {
+            const box = measured[i];
+            const seg = segments[i];
+            if (!box || now < seg.start) break;
+            const fraction = Math.min(1, (now - seg.start) / Math.max(0.05, seg.end - seg.start));
+            width = box.x + box.w * fraction;
+            if (fraction < 1) break;
+        }
+        return { width };
+    });
     return (
         <View style={[styles.lyricStripSweep, { opacity: alpha }]}>
             {/* Measuring row: where each word sits on screen. */}
             <View style={styles.lyricStripMeasure} pointerEvents="none">
                 {segments.map((seg, i) => (
-                    <Text key={i} style={[GX_TYPE.titleMedium, styles.lyricStrip]} onLayout={e => { boxes.current[i] = { x: e.nativeEvent.layout.x, w: e.nativeEvent.layout.width }; }}>{seg.text}</Text>
+                    <Text key={i} style={[GX_TYPE.titleMedium, styles.lyricStrip]} onLayout={e => {
+                        const { x, width } = e.nativeEvent.layout;
+                        boxes.modify(layout => {
+                            'worklet';
+                            layout[i] = { x, w: width };
+                            return layout;
+                        });
+                    }}>{seg.text}</Text>
                 ))}
             </View>
             <Text style={[GX_TYPE.titleMedium, styles.lyricStrip, styles.lyricStripUnsung]} numberOfLines={1}>{text}</Text>

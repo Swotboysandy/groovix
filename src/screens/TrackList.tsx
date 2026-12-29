@@ -1,5 +1,6 @@
 import { activity } from '../services/activity';
-import { appendSearchRows, searchWithPlaybackFallback, searchYouTube, type SearchPage } from '../services/search';
+import { PromoBanner, usePromos } from '../components/ProductPromos';
+import { searchRowID, appendSearchRows, searchWithPlaybackFallback, searchPreview, type SearchPage } from '../services/search';
 import Button from '../components/Button';
 import { matchesSearch, searchTrackScore } from '../services/searchRanking';
 import { haptic } from '../services/haptics';
@@ -133,10 +134,12 @@ export default function TrackListScreen() {
     const [loadingMore, setLoadingMore] = useState(false);
     const [remoteSuggestions, setRemoteSuggestions] = useState<SearchSuggestion[]>([]);
     const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+    const searchController = useRef<AbortController | null>(null);
     const searchRequestId = useRef(0);
     const paginationRequestId = useRef<number | null>(null);
     const suggestionRequestId = useRef(0);
     useEffect(() => () => {
+        searchController.current?.abort();
         searchRequestId.current += 1;
         suggestionRequestId.current += 1;
     }, []);
@@ -195,34 +198,36 @@ export default function TrackListScreen() {
             setSuggestionsLoading(false);
             return;
         }
+        const controller = new AbortController();
         setSuggestionsLoading(true);
         const timer = setTimeout(async () => {
             // typeahead: one YouTube Music completion request per pause in
             // typing, not a full catalogue search per keystroke.
-            const completions = await ytSearchSuggestions(q).catch(() => [] as string[]);
+            const completions = await ytSearchSuggestions(q, controller.signal).catch(() => [] as string[]);
             if (requestId !== suggestionRequestId.current) return;
             setRemoteSuggestions(completions.slice(0, 7).map(text => ({
                 key: `yt-suggest-${text}`, label: text, subtitle: '', query: text, kind: 'query' as const,
             })));
             setSuggestionsLoading(false);
         }, 180);
-        return () => clearTimeout(timer);
+        return () => { controller.abort(); clearTimeout(timer); };
     }, [query, submittedQuery, source]);
 
     useEffect(() => {
         const q = query.trim();
+        const controller = new AbortController();
         const requestId = suggestionRequestId.current;
         setTypeaheadTracks([]);
         setTypeaheadBrowse([]);
         if (source !== 'online' || q.length < 2 || normalizeSearchText(q) === normalizeSearchText(submittedQuery)) return;
         const timer = setTimeout(() => {
-            searchYouTube(q).then(page => {
+            searchPreview(q, controller.signal).then(page => {
                 if (requestId !== suggestionRequestId.current) return;
                 setTypeaheadTracks(page.tracks.slice(0, 3));
                 setTypeaheadBrowse([...page.artists, ...page.albums, ...page.playlists].slice(0, 4));
             }).catch(() => {});
         }, 350);
-        return () => clearTimeout(timer);
+        return () => { controller.abort(); clearTimeout(timer); };
     }, [query, submittedQuery, source]);
 
     const searchSuggestions = useMemo(() => rankAndDedupe(
@@ -234,6 +239,9 @@ export default function TrackListScreen() {
     const performSearch = useCallback(async (searchQuery?: string, filter: FilterTab = 'all') => {
         const q = (searchQuery || query).trim();
         if (!q) return;
+        searchController.current?.abort();
+        const controller = new AbortController();
+        searchController.current = controller;
         const requestId = ++searchRequestId.current;
         suggestionRequestId.current += 1;
         setRemoteSuggestions([]);
@@ -277,14 +285,14 @@ export default function TrackListScreen() {
                 if (!last?.continuation) setSearchContinuation(results.continuation);
                 // A continuation may have arrived since the last snapshot.
                 const merge = <T extends Track | Album | Artist | Playlist>(before: T[] | undefined, next: T[]) =>
-                    (current: T[]) => !before || current === before ? next : appendSearchRows(current, next.slice(before.length));
+                    (current: T[]) => !before || current === before ? next : appendSearchRows(next, current.slice(before.length));
                 setTracks(merge(last?.tracks, results.tracks));
                 setAlbums(merge(last?.albums, results.albums));
                 setArtists(merge(last?.artists, results.artists));
                 setPlaylists(merge(last?.playlists, results.playlists));
                 if (filter === 'all' || filter === 'songs') setRelatedSeed(results.tracks[0]);
             };
-            const results = await searchWithPlaybackFallback(q, filter, undefined, show);
+            const results = await searchWithPlaybackFallback(q, filter, undefined, show, controller.signal);
             if (requestId !== searchRequestId.current) return;
             show(results);
             const totalResults = results.tracks.length + results.albums.length + results.artists.length + results.playlists.length;
@@ -329,7 +337,7 @@ export default function TrackListScreen() {
         paginationRequestId.current = requestId;
         setLoadingMore(true);
         try {
-            const page = await searchWithPlaybackFallback(submittedQuery, activeFilter, token);
+            const page = await searchWithPlaybackFallback(submittedQuery, activeFilter, token, undefined, searchController.current?.signal);
             if (requestId !== searchRequestId.current) return;
             setTracks(previous => appendSearchRows(previous, page.tracks));
             setAlbums(previous => appendSearchRows(previous, page.albums));
@@ -359,6 +367,7 @@ export default function TrackListScreen() {
     };
 
     const openPlaylist = useCallback(async (playlist: Playlist) => {
+        searchController.current?.abort();
         const requestId = ++searchRequestId.current;
         setTopBrowse(undefined); setSearchContinuation(null); setLoadingMore(false);
         setLoading(true);
@@ -383,6 +392,7 @@ export default function TrackListScreen() {
     }, []);
 
     const c = theme === 'soundwave' ? GX_LIGHT : GX_DARK;
+    const promos = usePromos();
     const [recentSearches, setRecentSearches] = useState<Track[]>([]);
     const inputRef = useRef<TextInput>(null);
     useFocusEffect(useCallback(() => {
@@ -401,6 +411,7 @@ export default function TrackListScreen() {
         || (!!track.ytVideoId && currentTrack?.ytVideoId === track.ytVideoId);
 
     const clearSearch = () => {
+        searchController.current?.abort();
         searchRequestId.current += 1;
         suggestionRequestId.current += 1;
         setTypeaheadTracks([]);
@@ -413,7 +424,7 @@ export default function TrackListScreen() {
 
     // SongRow: 52dp art, title/artist, more button.
     const renderSongRow = (item: Track, key: string) => (
-        <TouchableOpacity key={key} style={styles.row} onPress={() => playFromSearch(item)} onLongPress={() => songMenu({ kind: 'track', track: item }, nav)} delayLongPress={280} activeOpacity={0.7}>
+        <TouchableOpacity testID={searchRowID(item)} key={key} style={styles.row} onPress={() => playFromSearch(item)} onLongPress={() => songMenu({ kind: 'track', track: item }, nav)} delayLongPress={280} activeOpacity={0.7}>
             <Image source={{ uri: API.getCoverUrl(item.album?.cover, 160) }} style={[styles.rowArt, { backgroundColor: c.surfaceVariant, borderColor: c.thumbnailBorder }]} />
             <View style={styles.rowCopy}>
                 <Text style={[GX_TYPE.titleMedium, { color: isCurrent(item) ? PLAYING_ACCENT : c.onBackground }]} numberOfLines={1}>{item.title}</Text>
@@ -438,8 +449,6 @@ export default function TrackListScreen() {
 
     const divider = (key: string) => <View key={key} style={[styles.divider, { backgroundColor: c.outline }]} />;
 
-    const withDividers = (nodes: React.ReactNode[], prefix: string) =>
-        nodes.flatMap((node, index) => index < nodes.length - 1 ? [node, divider(`${prefix}-div-${index}`)] : [node]);
 
     const openArtist = (artist: Artist) => nav.navigate('AlbumDetail', artist.ytBrowseId ? youtubeBrowseParams(artist) : { artistId: artist.id, artistData: artist });
     const openRelease = (item: Album | Playlist) => nav.navigate('AlbumDetail', releaseParams(item));
@@ -453,7 +462,7 @@ export default function TrackListScreen() {
     const renderTopResult = (track: Track) => (
         <View style={styles.topResult}>
             <Text style={[GX_TYPE.titleSmall, { color: c.onSurface }]}>Top result</Text>
-            <TouchableOpacity style={styles.topRow} onPress={() => playFromSearch(track)} onLongPress={() => songMenu({ kind: 'track', track }, nav)} activeOpacity={0.8}>
+            <TouchableOpacity testID={searchRowID(track)} style={styles.topRow} onPress={() => playFromSearch(track)} onLongPress={() => songMenu({ kind: 'track', track }, nav)} activeOpacity={0.8}>
                 <Image source={{ uri: API.getCoverUrl(track.album?.cover, 240) }} style={[styles.topArt, { backgroundColor: c.surfaceVariant }]} />
                 <View style={styles.rowCopy}>
                     <Text style={[GX_TYPE.titleLarge, { color: c.onSurface }]} numberOfLines={2}>{track.title}</Text>
@@ -509,7 +518,7 @@ export default function TrackListScreen() {
                             </TouchableOpacity>
                         </View>
                     ))}
-                    {typeaheadTracks.map(track => renderSongRow(track, `typeahead-${track.ytVideoId}`))}
+                    {typeaheadTracks.map(track => renderSongRow(track, `typeahead-${track.ytVideoId ?? track.source}-${track.id}`))}
                     {typeaheadBrowse.map(item => renderBrowseRow(`preview-${item.ytBrowseId}`,
                         'name' in item ? item.name : item.title,
                         'name' in item ? 'Artist' : typeof item.id === 'string' ? 'Playlist' : 'Album',
@@ -530,7 +539,9 @@ export default function TrackListScreen() {
             ).filter(track => matchesSearch(`${track.title} ${track.artist?.name || ''} ${track.album?.title || ''}`, q));
             return local.length === 0
                 ? <Text style={[GX_TYPE.bodyMedium, styles.message, { color: c.onSurfaceVariant }]}>Nothing in your library matches “{query.trim()}”</Text>
-                : <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.listContent}>{local.map(track => renderSongRow(track, `local-${track.id}`))}</ScrollView>;
+                : <FlatList keyboardShouldPersistTaps="handled" contentContainerStyle={styles.listContent}
+                    data={local} windowSize={5} keyExtractor={searchRowID}
+                    renderItem={({ item }) => renderSongRow(item, searchRowID(item))} />;
         }
 
         // Nothing submitted: Recent searches.
@@ -580,9 +591,16 @@ export default function TrackListScreen() {
         const artistRows = visibleBrowse(artists, 'artists').map(artist => renderBrowseRow(`artist-${artist.ytBrowseId ?? artist.id}`, artist.name, 'Artist', artist.picture, true, () => openArtist(artist)));
         const playlistRows = visibleBrowse(playlists, 'playlists').map(playlist => renderBrowseRow(`playlist-${playlist.ytBrowseId ?? playlist.id}`, playlist.title,
             ['Playlist', playlist.creatorName, playlist.numberOfTracks ? `${playlist.numberOfTracks} songs` : '', formatCatalogDuration(playlist.duration)].filter(Boolean).join(' · '), playlist.cover, false, () => openRelease(playlist), playlist));
-        const visibleSongs = activeFilter === 'all' ? tracks.slice(topBrowse ? 0 : 1, 6) : activeFilter === 'songs' ? tracks : [];
+        const visibleSongs = activeFilter === 'all' ? tracks.slice(topBrowse ? 0 : 1, 6) : [];
         const songs = visibleSongs.map(track => renderSongRow(track, `song-${track.ytVideoId ?? `${track.source}-${track.id}`}`));
         const body: React.ReactNode[] = [];
+        const poster = promos && <PromoBanner key="search-ad" item={promos[4]} placement="search" />;
+        let resultCount = activeFilter === 'all' && (topBrowse || topResult) ? 1 : 0;
+        const withDividers = (nodes: React.ReactNode[], prefix: string) =>
+            nodes.flatMap((node, index) => {
+                if (++resultCount === 5 && poster) return [node, poster];
+                return index < nodes.length - 1 ? [node, divider(`${prefix}-div-${index}`)] : [node];
+            });
         if (activeFilter === 'all') {
             if (topBrowse) body.push(<View key="top-browse">
                 {sectionTitle('Top result')}
@@ -609,8 +627,8 @@ export default function TrackListScreen() {
                 headings.add(section);
                 body.push(...withDividers(added, `group-${index}`));
             });
-        } else {
-            const rows = activeFilter === 'songs' ? songs : activeFilter === 'albums' ? albumRows : activeFilter === 'artists' ? artistRows : playlistRows;
+        } else if (activeFilter !== 'songs') {
+            const rows = activeFilter === 'albums' ? albumRows : activeFilter === 'artists' ? artistRows : playlistRows;
             if (rows.length === 0) return <Text style={[GX_TYPE.bodyMedium, styles.message, { color: c.onSurfaceVariant }]}>No results for “{submittedQuery}”</Text>;
             body.push(...withDividers(rows, activeFilter));
         }
@@ -642,6 +660,17 @@ export default function TrackListScreen() {
                 </View>,
             );
         }
+        if (activeFilter === 'songs') {
+            if (!tracks.length) return <Text style={[GX_TYPE.bodyMedium, styles.message, { color: c.onSurfaceVariant }]}>No results for “{submittedQuery}”</Text>;
+            return <FlatList data={tracks} windowSize={5} keyExtractor={searchRowID}
+                showsVerticalScrollIndicator={false} contentContainerStyle={styles.listContent}
+                renderItem={({ item, index }) => <>
+                    {index > 0 && !(index === 5 && poster) && divider('song-divider')}
+                    {renderSongRow(item, searchRowID(item))}
+                    {index === 4 && poster}
+                </>}
+                ListFooterComponent={<>{body}</>} />;
+        }
         return <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.listContent}>{body}</ScrollView>;
     };
 
@@ -664,6 +693,7 @@ export default function TrackListScreen() {
                     selectionColor={c.primary}
                     value={query}
                     onChangeText={(text) => {
+                        searchController.current?.abort();
                         searchRequestId.current += 1;
                         suggestionRequestId.current += 1;
                         setLoading(false);

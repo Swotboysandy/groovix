@@ -5,7 +5,8 @@ import { activity, trackActivity } from '../services/activity';
 import { playbackClock } from '../services/playbackClock';
 import React, { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { AppState, DeviceEventEmitter, NativeModules, StyleSheet } from 'react-native';
-import Video, { VideoRef } from 'react-native-video';
+import type { VideoRef } from 'react-native-video';
+import PlaybackDeck from '../components/PlaybackDeck';
 import RNFS from 'react-native-fs';
 import { API, getTidalProxyDashManifest, StreamData } from '../api';
 import { getPrefs, savePrefs } from '../store/preferences';
@@ -30,13 +31,13 @@ function shuffled<T>(list: T[]): T[] {
  * Last resort, like BitChord: the song's audio straight from YouTube, fetched
  * on the phone by NewPipe Extractor (native YouTubeAudio module).
  */
-async function youTubeStream(track: Track): Promise<StreamData | null> {
+async function youTubeStream(track: Track, active: () => boolean, speculative = false): Promise<StreamData | null> {
     const native = NativeModules.YouTubeAudio;
     if (!native?.resolve) return null;
     try {
         const videoId = track.ytVideoId || await seedVideoId(track);
-        if (!videoId) return null;
-        const got = await native.resolve(videoId);
+        if (!videoId || !active()) return null;
+        const got = speculative && native.prefetch ? await native.prefetch(videoId) : await native.resolve(videoId);
         if (!got?.url) return null;
         const codec = String(got.codec || '').toUpperCase();
         return {
@@ -79,7 +80,19 @@ const RADIO_SEEDS_PER_REFILL = 3;
 
 export type StreamQuality = 'HI_RES_LOSSLESS' | 'LOSSLESS' | 'HIGH' | 'LOW';
 
-/** A queued song's stream, fetched ahead of time. */
+function coverMetadata(currentTrack: Track) {
+    const artist = currentTrack.artist?.name || '';
+    const cover = currentTrack.album?.cover || currentTrack.coverUrl;
+    const uri = cover && (cover.startsWith('content://') ? cover : API.getCoverUrl(cover, 640));
+    return {
+        title: currentTrack.title || '',
+        artist,
+        subtitle: currentTrack.album?.title || '',
+        description: artist,
+        imageUri: uri?.startsWith('/') ? 'file://' + uri : uri || undefined,
+    };
+}
+
 type Prepared = { queued: Track; resolved: Track; quality: StreamQuality; at: number; data: StreamData };
 
 // Formats the REAL, ffprobe-verified format of what's actually playing into a short label
@@ -111,7 +124,7 @@ interface PlayerContextType {
     duration: number;
     volume: number;
     quality: StreamQuality;
-    playTrack: (track: Track, startAt?: number) => void;
+    playTrack: (track: Track, startAt?: number, livePosition?: () => number | undefined) => void;
     playPlaylist: (tracks: Track[], startIndex?: number) => void;
     togglePlayPause: () => void;
     seek: (time: number) => void;
@@ -273,7 +286,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const [volume, setVolumeState] = useState(0.7);
     const [quality, setQualityState] = useState<StreamQuality>('LOSSLESS');
     const [streamUrl, setStreamUrl] = useState<string | null>(null);
-    const [notificationArtworkUri, setNotificationArtworkUri] = useState<string | undefined>(undefined);
     const [verifiedFormat, setVerifiedFormat] = useState<VerifiedFormat | null>(null);
     const [lucidaProgress, setLucidaProgress] = useState<{ bytesWritten: number; totalBytes: number | null; startedAt: number } | null>(null);
     const [usingFallback, setUsingFallback] = useState(false);
@@ -289,11 +301,14 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const currentTimeRef = useRef(0);
     const pendingSeekRef = useRef<number | null>(null);
+    const livePositionRef = useRef<(() => number | undefined) | undefined>(undefined);
     const seekInFlightRef = useRef(false);
     const seekGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const streamRequestIdRef = useRef(0);
     // The next song's stream, fetched while the current one plays.
     const prefetchRef = useRef<Prepared | null>(null);
+    const [warm, setWarm] = useState<{ queued: Track; uri: string; quality: StreamQuality } | null>(null);
+    const preparedUris = useRef(new WeakMap<StreamData, string>());
     const prefetchPendingRef = useRef<{ queued: Track; quality: StreamQuality; claimed: boolean; promise: Promise<Prepared | null> } | null>(null);
     // The prepared stream of the song now starting, kept while a YouTube song is matched.
     const carriedRef = useRef<Prepared | null>(null);
@@ -512,54 +527,17 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }, []);
 
     const resolveStream = async (data: StreamData, trackId: number): Promise<string> => {
+        const existing = preparedUris.current.get(data);
+        if (existing) return existing;
         if (data.isDash && data.dashXml) {
             // One file per request: a late, obsolete request must never overwrite
             // the manifest the current stream is reading.
             const mpdPath = `${RNFS.TemporaryDirectoryPath}/stream_${trackId}_${++manifestSeqRef.current}.mpd`;
             await RNFS.writeFile(mpdPath, data.dashXml, 'utf8');
+            preparedUris.current.set(data, `file://${mpdPath}`);
             return `file://${mpdPath}`;
         }
         return data.url;
-    };
-
-    // Media3's notification bitmap loader is not reliable with every remote artwork
-    // host used by our catalog providers. Cache the cover locally before mounting the
-    // player so Android receives a stable file:// URI for lock-screen/media surfaces.
-    const prepareNotificationArtwork = async (track: Track): Promise<string | undefined> => {
-        const supplied = track.coverUrl || track.album?.cover;
-        if (!supplied) return undefined;
-        if (supplied.startsWith('file://')) return supplied;
-        const remote = supplied.startsWith('http') ? supplied : API.getCoverUrl(supplied, 512);
-        if (!remote) return undefined;
-
-        const artworkPath = `${RNFS.CachesDirectoryPath}/groovix-media-${track.id}.jpg`;
-        let timeout: ReturnType<typeof setTimeout> | null = null;
-        try {
-            if (await RNFS.exists(artworkPath)) return `file://${artworkPath}`;
-            const download = RNFS.downloadFile({
-                fromUrl: remote,
-                toFile: artworkPath,
-                headers: { 'User-Agent': 'Groovix/1.0' },
-            });
-            const result = await Promise.race([
-                download.promise,
-                new Promise<never>((_, reject) => {
-                    timeout = setTimeout(() => {
-                        RNFS.stopDownload(download.jobId);
-                        reject(new Error('Artwork download timed out'));
-                    }, 1800);
-                }),
-            ]);
-            if (timeout) clearTimeout(timeout);
-            if (result.statusCode >= 200 && result.statusCode < 300 && result.bytesWritten > 0) {
-                return `file://${artworkPath}`;
-            }
-        } catch {
-            // Remote artwork is still useful to Android when the local cache fails.
-        } finally {
-            if (timeout) clearTimeout(timeout);
-        }
-        return remote;
     };
 
     // Credential-free fallback for a temporarily unavailable primary source. It only
@@ -588,7 +566,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             // wins when it has one, because it answers with a direct FLAC.
             const [mono, yt] = await Promise.all([
                 readyData || monochromeBlockedRef.current === track.id ? null : monochromeStream(track).catch(() => null),
-                skipYouTube ? null : readyData ?? youTubeStream(track),
+                skipYouTube ? null : readyData ?? youTubeStream(track, () => requestId === streamRequestIdRef.current),
             ]);
             const data = mono ?? yt ?? (await API.getFreeFallbackStream(track));
             if (requestId !== streamRequestIdRef.current) return;
@@ -617,11 +595,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         fallbackRequestRef.current = null;
         fallbackStageRef.current = null;
         sourceLoadedRef.current = false;
-        // Artwork must not hold downloaded/ready audio hostage for up to 1.8s.
-        // Publish the stable local cover to the media session when it arrives.
-        void prepareNotificationArtwork(track).then(artwork => {
-            if (requestId === streamRequestIdRef.current) setNotificationArtworkUri(artwork);
-        }).catch(() => undefined);
         try {
             currentTrackRef.current = track;
             lucidaRetriesRef.current = 0;
@@ -700,6 +673,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const startTrack = useCallback((track: Track, startAt: number = 0, recordHistory: boolean = true, matched = false, retry = false) => {
         if (!matched && !retry) {
+            livePositionRef.current = undefined;
             protectPlayback(track);
             loadingRef.current = { backgrounded: AppState?.currentState === 'background', retried: false };
         }
@@ -769,7 +743,6 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         rememberPlayed(track);
         if (!retry) recordPlayedTrack(track).catch(() => undefined);
-        setNotificationArtworkUri(undefined);
         setCurrentTrack(track);
         desiredPlayingRef.current = true;
         lastTransportIntentAtRef.current = Date.now();
@@ -796,12 +769,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         else void fetchStream(track, qualityRef.current);
     };
 
-    const playTrack = useCallback((track: Track, startAt: number = 0) => {
+    const playTrack = useCallback((track: Track, startAt: number = 0, livePosition?: () => number | undefined) => {
         pickedTrackIdRef.current = track.id;
         playlistRef.current = [];
         autoQueueRef.current = [];
         syncUpNext();
         startTrack(track, startAt, true);
+        livePositionRef.current = livePosition;
     }, [startTrack, syncUpNext]);
 
     const playPlaylist = useCallback((tracks: Track[], startIndex = 0) => {
@@ -855,6 +829,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const seek = useCallback((time: number, activeDuration = duration) => {
         if (!currentTrackRef.current || !Number.isFinite(time)) return;
+        livePositionRef.current = undefined;
         const target = Math.max(0, sourceLoadedRef.current && activeDuration > 0 ? Math.min(time, activeDuration) : time);
         playbackClock.set(target);
         currentTimeRef.current = target;
@@ -973,6 +948,13 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 setIsPlaying(desiredPlayingRef.current);
                 streamReloadingRef.current = false;
             }, 8000);
+        }
+        // Resolve a Jam join once, after matching and buffering. Starting at
+        // the old poll position would require a second audible correction.
+        const live = livePositionRef.current?.();
+        livePositionRef.current = undefined;
+        if (live !== undefined && Number.isFinite(live)) {
+            pendingSeekRef.current = live > 1 ? live : null;
         }
         if (pendingSeekRef.current !== null) {
             const seekTo = pendingSeekRef.current;
@@ -1319,10 +1301,16 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                 if (!stillNext()) return null;
                 // The same order as playing it: the lossless sources, then YouTube.
                 const data = (isYouTubeOnly(real) ? null : await API.getTrackStreamData(real, requestedQuality).catch(() => null))
-                    ?? (stillNext() ? await youTubeStream(real) : null);
+                    ?? (stillNext() ? await youTubeStream(real, stillNext, true) : null);
                 if (data && stillNext()) {
                     ready = { queued: nextTrack, quality: requestedQuality, resolved: real, at: Date.now(), data };
-                    if (!request.claimed) prefetchRef.current = ready;
+                    if (!request.claimed) {
+                        prefetchRef.current = ready;
+                        const uri = await resolveStream(data, real.id).catch(() => null);
+                        if (uri && !request.claimed && stillNext() && prefetchRef.current === ready) {
+                            setWarm({ queued: nextTrack, uri, quality: requestedQuality });
+                        }
+                    }
                 }
             } catch { /* The normal playback path will resolve the track. */ }
             finally {
@@ -1455,15 +1443,8 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     // be an absolute URL (remote cover) or a file:// path for local downloads.
     const mediaMetadata = useMemo(() => {
         if (!currentTrack) return undefined;
-        const artist = currentTrack.artist?.name || '';
-        return {
-            title: currentTrack.title || '',
-            artist,
-            subtitle: currentTrack.album?.title || '',
-            description: artist,
-            imageUri: notificationArtworkUri,
-        };
-    }, [currentTrack, notificationArtworkUri]);
+        return coverMetadata(currentTrack);
+    }, [currentTrack]);
 
     const playerSummary = useMemo<PlayerSummaryContextType>(() => ({
         currentTrack,
@@ -1489,6 +1470,20 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         ...(/\.mpd(?:[?#]|$)/i.test(playerUrl) ? { type: 'mpd' as const } : {}),
         metadata: mediaMetadata,
     } : undefined, [playerUrl, mediaMetadata]);
+    const smooth = !onTrackEndRef.current && !livePositionRef.current && !pendingSeekRef.current;
+    const standby = useMemo(() => {
+        if (!smooth || !nextTrack || repeatMode === 'one' || !duration || !streamUrl || !isPlaying) return undefined;
+        const path = nextTrack.localPath;
+        const uri = path ? (path.startsWith('file://') ? path : 'file://' + path)
+            : warm?.queued === nextTrack && warm.quality === requestedQuality ? warm.uri : undefined;
+        if (!uri || uri === streamUrl) return undefined;
+        return {
+            uri,
+            ...(/\.mpd(?:[?#]|$)/i.test(uri) ? { type: 'mpd' as const } : {}),
+            metadata: coverMetadata(nextTrack),
+            bufferConfig: { minBufferMs: 4500, maxBufferMs: 15000, bufferForPlaybackMs: 900, bufferForPlaybackAfterRebufferMs: 2500 },
+        };
+    }, [smooth, nextTrack, repeatMode, duration, streamUrl, isPlaying, warm, requestedQuality]);
     const onBuffer = useCallback(({ isBuffering: buffering }: { isBuffering: boolean }) => {
         if (streamUrl && (buffering || sourceLoadedRef.current)) setIsBuffering(buffering);
     }, [streamUrl]);
@@ -1505,14 +1500,19 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
             }}>
                 {children}
                 {videoSource && (
-                    <Video
+                    <PlaybackDeck
+                    standby={standby}
+                    expectedDuration={nextTrack?.duration}
+                    waiting={!streamUrl}
+                    smooth={smooth && isPlaying}
                     key={playerGenerationRef.current}
                     ref={videoRef}
                     // A remote .mpd is DASH — tell the player explicitly, because
                     // it does not reliably infer DASH from the URL alone (the
                     // manifest would load but never start, stuck at 0:00).
                     source={videoSource}
-                    paused={!isPlaying || !streamUrl}
+                    // A Jam listener should never hear the intro before the initial seek.
+                    paused={!isPlaying || !streamUrl || !!livePositionRef.current}
                     volume={volume}
                     onProgress={onProgress}
                     progressUpdateInterval={250}

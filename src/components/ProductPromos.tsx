@@ -92,10 +92,10 @@ export function PromoCard({ item, c, heroWidth, placement }: { item: Promo; c: G
     );
 }
 
-export const PromoBanner = React.memo(function PromoBanner({ item }: { item: Promo }) {
-    const link = useLink(item, 'banner');
+export const PromoBanner = React.memo(function PromoBanner({ item, placement = 'banner' }: { item: Promo; placement?: 'banner' | 'search' }) {
+    const link = useLink(item, placement);
     return (
-        <View style={[styles.banner, { backgroundColor: item.tint }]}>
+        <View style={[styles.banner, placement === 'search' && styles.searchBanner, { backgroundColor: item.tint }]}>
             <TouchableScale {...link} style={styles.content} activeScale={0.98}>
                 <Image source={item.art} style={styles.cover} />
                 <View style={styles.copy}>
@@ -124,6 +124,7 @@ export function ExplorePromo({ item, width, height }: { item: Promo; width: numb
 
 const styles = StyleSheet.create({
     banner: { marginHorizontal: PAGE_GUTTER, marginBottom: 26, flexDirection: 'row', borderRadius: 18 },
+    searchBanner: { marginVertical: 12 },
     content: { flex: 1, flexDirection: 'row', alignItems: 'center', padding: 12, paddingRight: 0, gap: 12 },
     cover: { width: 86, height: 86, borderRadius: 12 },
     copy: { flex: 1, gap: 4 },

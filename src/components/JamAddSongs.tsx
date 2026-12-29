@@ -6,7 +6,7 @@ import Ionicons from 'react-native-vector-icons/Ionicons';
 import { API } from '../api';
 import { useTheme } from '../context/ThemeContext';
 import { haptic } from '../services/haptics';
-import { appendSearchRows, searchWithPlaybackFallback, type SearchPage } from '../services/search';
+import { searchRowID, appendSearchRows, searchWithPlaybackFallback, type SearchPage } from '../services/search';
 import { musicBrowse, searchSuggestions, trackIds, youtubeTrack } from '../services/ytmusic';
 import { getListeningProfile } from '../store/listeningProfile';
 import { ACCENT_RED, GX_DARK, GX_LIGHT, GX_TYPE, PAGE_GUTTER, SUCCESS, type GXColors } from '../theme/groovix';
@@ -45,11 +45,11 @@ async function songsIn(item: Collection): Promise<Track[]> {
     return (typeof item.id === 'string' ? await API.getPlaylist(item.id) : await API.getAlbum(item.id)).tracks;
 }
 
-const Row = React.memo(function Row({ art, round, title, subtitle, state, onPress, c }: {
-    art?: string; round?: boolean; title: string; subtitle: string; state: 'add' | 'added' | 'open'; onPress: () => void; c: GXColors;
+const Row = React.memo(function Row({ testID, art, round, title, subtitle, state, onPress, c }: {
+    testID?: string; art?: string; round?: boolean; title: string; subtitle: string; state: 'add' | 'added' | 'open'; onPress: () => void; c: GXColors;
 }) {
     return (
-        <TouchableScale style={styles.row} onPress={onPress} disabled={state === 'added'} activeScale={0.985} accessibilityRole="button" accessibilityLabel={state === 'open' ? `Open ${title}` : state === 'added' ? `${title}, added` : `Add ${title}`}>
+        <TouchableScale testID={testID} style={styles.row} onPress={onPress} disabled={state === 'added'} activeScale={0.985} accessibilityRole="button" accessibilityLabel={state === 'open' ? `Open ${title}` : state === 'added' ? `${title}, added` : `Add ${title}`}>
             <Image source={{ uri: API.getCoverUrl(art, 160) }} style={[styles.art, round && styles.round, { backgroundColor: c.surfaceVariant }]} />
             <View style={styles.copy}>
                 <Text style={[GX_TYPE.titleMedium, { color: c.onBackground }]} numberOfLines={1}>{title}</Text>
@@ -91,6 +91,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
     const settled = useRef('');
     const [mine, setMine] = useState<{ recent: Track[]; liked: Track[] }>({ recent: [], liked: [] });
     const request = useRef(0);
+    const activeSearch = useRef<AbortController | null>(null);
     const text = query.trim();
 
     useEffect(() => {
@@ -99,6 +100,8 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
     }, [visible]);
 
     useEffect(() => {
+        const controller = new AbortController();
+        activeSearch.current = controller;
         const id = ++request.current;
         setOpened(null);
         setFailed(false);
@@ -117,30 +120,31 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
                     const last = shown?.provider === 'playback' && page.provider === 'youtube' ? undefined : shown;
                     const before = last?.[key];
                     const rows = page[key];
-                    setItems(current => !before || current === before ? rows : appendSearchRows(current, rows.slice(before.length)));
+                    setItems(current => !before || current === before ? rows : appendSearchRows(rows, current.slice(before.length)));
                     if (!last?.continuation) setMore(page.continuation);
                     setLoading(false);
                     shown = page;
                 };
-                show(await searchWithPlaybackFallback(text, tab, undefined, show));
+                show(await searchWithPlaybackFallback(text, tab, undefined, show, controller.signal));
             } catch {
                 if (id === request.current) { setItems([]); setFailed(true); }
             } finally {
                 if (id === request.current) setLoading(false);
             }
         }, 300);
-        return () => { clearTimeout(timer); request.current += 1; };
+        return () => { controller.abort(); clearTimeout(timer); request.current += 1; };
     }, [visible, text, tab, attempt]);
 
     useEffect(() => {
         if (!visible || text.length < 2 || tab === 'liked' || text === settled.current) { setTerms([]); return; }
+        const controller = new AbortController();
         let active = true;
         const timer = setTimeout(() => {
-            searchSuggestions(text).catch(() => [] as string[]).then(found => {
+            searchSuggestions(text, controller.signal).catch(() => [] as string[]).then(found => {
                 if (active) setTerms(found.filter(term => term.toLocaleLowerCase() !== text.toLocaleLowerCase()).slice(0, 3));
             });
         }, 180);
-        return () => { active = false; clearTimeout(timer); };
+        return () => { active = false; controller.abort(); clearTimeout(timer); };
     }, [visible, text, tab]);
 
     const pick = (term: string) => { haptic('select'); settled.current = term.trim(); setTerms([]); setQuery(term); };
@@ -150,7 +154,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
         const id = request.current;
         setLoadingMore(true);
         try {
-            const page = await searchWithPlaybackFallback(text, tab, more);
+            const page = await searchWithPlaybackFallback(text, tab, more, undefined, activeSearch.current?.signal);
             if (id !== request.current) return;
             setItems(previous => appendSearchRows(previous, tab === 'songs' ? page.tracks : page[tab]));
             setMore(page.continuation === more ? null : page.continuation);
@@ -162,6 +166,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
     };
 
     const open = useCallback(async (item: Collection) => {
+        activeSearch.current?.abort();
         const id = ++request.current;
         setOpened({ title: nameOf(item), tracks: [] });
         setLoading(true);
@@ -198,7 +203,7 @@ export default function JamAddSongs({ visible, onClose, queued, onAdd, onPlayLik
         }
         const track = item as Track;
         const added = trackIds(track).some(id => queued.has(id));
-        return <Row art={track.album?.cover || track.coverUrl} title={track.title} subtitle={track.artist?.name || ''} state={added ? 'added' : 'add'} onPress={() => { haptic('select'); onAdd(track); }} c={c} />;
+        return <Row testID={searchRowID(track)} art={track.album?.cover || track.coverUrl} title={track.title} subtitle={track.artist?.name || ''} state={added ? 'added' : 'add'} onPress={() => { haptic('select'); onAdd(track); }} c={c} />;
     };
 
     const heading = opened ? null : browsing && tab === 'songs' && mine.recent.length ? 'Recently played' : null;

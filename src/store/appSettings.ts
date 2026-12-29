@@ -37,8 +37,8 @@ export interface AppSettings {
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
-    qualityWifi: 'LOSSLESS',
-    qualityMobile: 'LOSSLESS',
+    qualityWifi: 'HI_RES_LOSSLESS',
+    qualityMobile: 'HI_RES_LOSSLESS',
     sourceOrder: ['TIDAL', 'JIOSAAVN', 'AUDIUS'],
     noRepeatInSession: false,
     autoplay: true,

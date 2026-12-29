@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
-    View, Text, Modal, Pressable, ScrollView, StyleSheet, NativeModules,
+    View, Text, Modal, Pressable, ScrollView, StyleSheet, NativeModules, AppState,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { checkOta } from '../services/otaUpdates';
 import { checkForUpdate, downloadAndInstall, type UpdateInfo } from '../services/updater';
 import { useAppDialog } from '../context/DialogContext';
@@ -10,7 +9,6 @@ import { useTheme } from '../context/ThemeContext';
 import { ACCENT_RED } from '../theme/groovix';
 import Button from './Button';
 
-const NOTIFIED_KEY = 'groovix:update-notified';
 const RECHECK_MS = 6 * 60 * 60 * 1000;
 
 /** The first plain sentence of the release notes, for the notification text. */
@@ -28,24 +26,24 @@ export default function UpdatePrompt() {
 
     useEffect(() => {
         let active = true;
+        let lastCheck = 0;
         const check = async () => {
+            lastCheck = Date.now();
             const info = await checkForUpdate().catch(() => null);
             // No new APK: pick up a JavaScript update quietly, for the next start.
             if (!info) { void checkOta(); return; }
             if (!active) return;
             setUpdate(info);
-            // One shade notification per new version, so it isn't repeated every check.
-            const notified = await AsyncStorage.getItem(NOTIFIED_KEY).catch(() => null);
-            if (notified !== info.version) {
-                NativeModules.ApkInstaller?.notifyUpdate?.(info.version, firstLine(info.notes));
-                await AsyncStorage.setItem(NOTIFIED_KEY, info.version).catch(() => {});
-            }
+            NativeModules.ApkInstaller?.notifyUpdate?.(info.version, firstLine(info.notes));
         };
         // Let the first frame render, then check; again every few hours while
         // the app stays alive (music playing in the background, for example).
         const first = setTimeout(check, 500);
         const repeat = setInterval(check, RECHECK_MS);
-        return () => { active = false; clearTimeout(first); clearInterval(repeat); };
+        const resume = AppState.addEventListener('change', state => {
+            if (state === 'active' && Date.now() - lastCheck >= RECHECK_MS) void check();
+        });
+        return () => { resume.remove(); active = false; clearTimeout(first); clearInterval(repeat); };
     }, []);
 
     const handleUpdate = async () => {

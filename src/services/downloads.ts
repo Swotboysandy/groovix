@@ -1,3 +1,4 @@
+import { mapConcurrent } from './asyncTools';
 import NetInfo from '@react-native-community/netinfo';
 import RNFS from 'react-native-fs';
 import { API, getDashManifestDuration, getTidalSegmentProxyUrl } from '../api';
@@ -232,7 +233,17 @@ async function isUsableDashDownload(path: string): Promise<boolean> {
     return duration <= 0 || duration > 35;
 }
 
-export async function findDownloadedTrack(track: Track): Promise<string | null> {
+const lookups = new Map<string, Promise<string | null>>();
+export function findDownloadedTrack(track: Track): Promise<string | null> {
+    const key = downloadBaseName(track);
+    const pending = lookups.get(key);
+    if (pending) return pending;
+    const lookup = lookupDownload(track).finally(() => lookups.delete(key));
+    lookups.set(key, lookup);
+    return lookup;
+}
+
+async function lookupDownload(track: Track): Promise<string | null> {
     await ensureDownloadDirectory();
     const baseName = downloadBaseName(track);
     const directories = [DOWNLOAD_DIRECTORY, RNFS.DownloadDirectoryPath].filter(Boolean);
@@ -339,6 +350,7 @@ async function downloadOrReuseTrack(
     return { path: destination, bytes, format };
 }
 
+const metadataCache = new Map<string, { stamp: string; data: DownloadMetadata }>();
 export async function listDownloadedTracks(): Promise<DownloadedTrackFile[]> {
     await ensureDownloadDirectory();
     const directories = [DOWNLOAD_DIRECTORY, RNFS.DownloadDirectoryPath].filter(Boolean);
@@ -346,34 +358,49 @@ export async function listDownloadedTracks(): Promise<DownloadedTrackFile[]> {
     const downloads: DownloadedTrackFile[] = [];
     for (const directory of directories) {
         const files = await RNFS.readDir(directory).catch(() => []);
+        const listing = new Map(files.map(file => [file.name, file]));
         const audio = files.map(file => ({
             file,
             extension: file.name.match(/\.([^.]+)$/)?.[1].toLowerCase() || '',
         })).filter(({ file, extension }) => file.isFile() && AUDIO_EXTENSIONS.includes(extension));
         audio.sort((a, b) => AUDIO_EXTENSIONS.indexOf(a.extension) - AUDIO_EXTENSIONS.indexOf(b.extension)
             || a.file.name.localeCompare(b.file.name));
-        for (const { file, extension } of audio) {
+        // Validate in small batches, then pick the first usable format in sorted order.
+        const results = await mapConcurrent(audio, 4, async ({ file, extension }) => {
             const name = file.name.replace(/\.[^/.]+$/, '');
-            const key = name.toLowerCase();
-            if (seen.has(key)) continue;
-            if (extension === 'mpd' && !(await isUsableDashDownload(file.path))) continue;
-            seen.add(key);
+            if (seen.has(name.toLowerCase())) return null;
+            if (extension === 'mpd' && !(await isUsableDashDownload(file.path))) return null;
             let metadata: DownloadMetadata | null = null;
-            try {
-                metadata = JSON.parse(await RNFS.readFile(`${directory}/${name}.json`, 'utf8'));
-            } catch { /* legacy download without metadata */ }
+            const sidecar = listing.get(name + '.json');
+            if (sidecar) {
+                const stamp = sidecar.mtime && sidecar.mtime.getTime() + ':' + sidecar.size;
+                const cached = metadataCache.get(sidecar.path);
+                if (stamp && cached?.stamp === stamp) metadata = cached.data;
+                else try {
+                    metadata = JSON.parse(await RNFS.readFile(sidecar.path, 'utf8'));
+                    if (stamp && metadata) {
+                        metadataCache.set(sidecar.path, { stamp, data: metadata });
+                        if (metadataCache.size > 1000) metadataCache.delete(metadataCache.keys().next().value!);
+                    }
+                } catch { /* legacy download without metadata */ }
+            }
             const split = name.split(' - ');
-            const coverPath = metadata?.coverFile ? `${directory}/${metadata.coverFile}` : `${directory}/${name}.jpg`;
-            downloads.push({
+            const coverFile = metadata?.coverFile || name + '.jpg';
+            return {
                 name,
                 title: metadata?.title || (split.length > 1 ? split.slice(1).join(' - ') : name),
                 artist: metadata?.artist || (split.length > 1 ? split[0] : 'Unknown'),
                 quality: metadata?.quality,
                 path: file.path,
-                coverPath: await RNFS.exists(coverPath) ? coverPath : undefined,
+                coverPath: listing.has(coverFile) ? directory + '/' + coverFile : undefined,
                 size: Number(file.size),
                 mtime: file.mtime ? new Date(file.mtime) : new Date(),
-            });
+            };
+        });
+        for (const result of results) {
+            if (!result || seen.has(result.name.toLowerCase())) continue;
+            seen.add(result.name.toLowerCase());
+            downloads.push(result);
         }
     }
     return downloads.sort((a, b) => b.mtime.getTime() - a.mtime.getTime());
