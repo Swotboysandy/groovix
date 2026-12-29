@@ -1520,6 +1520,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
                     <PlaybackDeck
                     standby={standby}
                     expectedDuration={nextTrack?.duration}
+                    loadedDuration={duration}
                     waiting={!streamUrl}
                     smooth={smooth && isPlaying}
                     key={playerGenerationRef.current}

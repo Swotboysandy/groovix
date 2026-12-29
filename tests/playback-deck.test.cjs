@@ -16,7 +16,7 @@ const AppState = {
 new Function('require', 'exports', js)(key => key === 'react' ? React : key === 'react-native' ? { AppState } : 'Video', out);
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
-function harness() {
+function harness(getCurrentPosition) {
     const volumes = [], pauses = [], loads = [], ends = [];
     let tree;
     const a = { uri: 'a' }, b = { uri: 'b', bufferConfig: { maxBufferMs: 15000 } };
@@ -27,7 +27,7 @@ function harness() {
         const element = React.createElement(out.default, props);
         if (tree) tree.update(element);
         else tree = create(element, { createNodeMock: ({ props: p }) => ({
-            pause: () => pauses.push(p.source.uri), setVolume: n => volumes.push(n),
+            getCurrentPosition, pause: () => pauses.push(p.source.uri), setVolume: n => volumes.push(n),
         }) });
     });
     render({});
@@ -55,6 +55,30 @@ test('screen off advances consecutive songs on the same native view without a st
         assert.equal(h.videos()[0].source.uri, 'd');
         assert.equal(h.loads.length, 3);
         assert.deepEqual(h.pauses, []);
+    } finally { h.close(); AppState.change('active'); }
+});
+
+test('screen off recovers a missing end event from native position and ignores paused and superseded probes', async () => {
+    let finish;
+    let position = 40;
+    const h = harness(() => position === null ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(position));
+    const tick = () => new Promise(resolve => setTimeout(resolve, 420));
+    try {
+        AppState.change('background');
+        h.render({ loadedDuration: 100 });
+        await tick();
+        assert.equal(h.ends.length, 0);
+        position = null;
+        h.render({ source: h.b });
+        await tick();
+        h.render({ source: { uri: 'c' }, paused: true });
+        finish(100);
+        position = 100;
+        await tick();
+        assert.equal(h.ends.length, 0);
+        h.render({ paused: false });
+        await tick();
+        assert.equal(h.ends.length, 1);
     } finally { h.close(); AppState.change('active'); }
 });
 

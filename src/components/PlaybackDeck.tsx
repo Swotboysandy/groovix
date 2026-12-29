@@ -11,12 +11,13 @@ type DeckProps = Omit<Props, 'source'> & {
     waiting: boolean;
     smooth: boolean;
     expectedDuration?: number;
+    loadedDuration?: number;
 };
 
 // Keep a prepared decoder mounted by URI when it becomes the active player.
 // The standby has no notification, audio focus or progress callbacks.
 const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
-    { source, standby, waiting, smooth, expectedDuration, ...props }, ref,
+    { source, standby, waiting, smooth, expectedDuration, loadedDuration = 0, ...props }, ref,
 ) {
     const [deck, setDeck] = useState({ source, key: 0 });
     const [hidden, setHidden] = useState(AppState.currentState !== 'active');
@@ -56,6 +57,29 @@ const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
     }, [background, active.uri, level]);
     const remaining = useRef(Infinity);
     const autoStarted = useRef(false);
+    // Fabric can defer the end event while the display sleeps. Read the
+    // decoder clock directly, never infer completion from wall time.
+    useEffect(() => {
+        if (!background || waiting || props.paused || !(loadedDuration > 0)) return;
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout>;
+        const check = async () => {
+            const player = players.current.get(active.uri);
+            try {
+                const position = await player?.getCurrentPosition();
+                if (cancelled || autoStarted.current) return;
+                if (position != null && Number.isFinite(position) && Math.abs(loadedDuration - position) <= 0.05) {
+                    autoStarted.current = true;
+                    callbacks.current.onEnd?.();
+                    return;
+                }
+                if (position != null && Number.isFinite(position)) remaining.current = loadedDuration - position;
+            } catch { /* View may be attaching during a track change. */ }
+            if (!cancelled) timer = setTimeout(check, Math.max(300, Math.min(10000, remaining.current * 1000)));
+        };
+        timer = setTimeout(check, 350);
+        return () => { cancelled = true; clearTimeout(timer); };
+    }, [background, waiting, props.paused, active.uri, loadedDuration]);
     useImperativeHandle(ref, () => players.current.get(active.uri)!, [active.uri]);
 
     useLayoutEffect(() => {
