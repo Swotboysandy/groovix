@@ -39,6 +39,22 @@ class ApkInstaller(reactContext: ReactApplicationContext) :
 
     override fun getName() = "ApkInstaller"
 
+    @ReactMethod
+    fun notificationStatus(promise: Promise) {
+        val ctx = reactApplicationContext
+        promise.resolve(runCatching {
+            val manager = ctx.getSystemService(NotificationManager::class.java)
+            val mode = ctx.getSystemService(android.media.AudioManager::class.java).ringerMode
+            when {
+                !NotificationManagerCompat.from(ctx).areNotificationsEnabled() -> "off"
+                manager.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL -> "dnd"
+                mode == android.media.AudioManager.RINGER_MODE_SILENT -> "silent"
+                mode == android.media.AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+                else -> "on"
+            }
+        }.getOrDefault("unknown"))
+    }
+
     // ReactDelegate unloads only its Activity surface. This one belongs to the
     // application ReactHost and never attaches to an Activity window.
     private var playerSurface: ReactSurface? = null

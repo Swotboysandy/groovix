@@ -1,3 +1,4 @@
+import { activity } from '../services/activity';
 import React, {
     createContext, useContext, useState, useRef,
     useCallback, useEffect, useMemo,
@@ -427,6 +428,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     }, [pushState, pollAndRemember, startTimers]);
 
     const createRoom = useCallback(async (name: string): Promise<string> => {
+        activity('jam_create');
         for (let attempt = 0; attempt < 6; attempt += 1) {
             const slug = makeCode();
             const { data, error } = await supabase
@@ -444,6 +446,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
     }, [enterRoom]);
 
     const joinRoom = useCallback(async (code: string, name: string): Promise<boolean> => {
+        activity('jam_join');
         const slug = code.trim().toUpperCase();
         const { data, error } = await supabase
             .from(TABLE)
@@ -638,6 +641,7 @@ export function JamProvider({ children }: { children: React.ReactNode }) {
 
     // ── Queue / vote / chat — update our row, reflect instantly ───────────────
     const addToQueue = useCallback((track: Track) => {
+        activity('jam_add');
         if (queueRef.current.some(item => item.track.id === track.id)) return;
         const entry = { id: `${track.id}-${rid()}`, track: minTrack(track), ts: Date.now() };
         me.current = { ...me.current, adds: [...me.current.adds, entry].slice(-MAX_ADDS) };

@@ -38,6 +38,8 @@ import { AppResetContext } from './src/context/AppContext';
 import { ThemeProvider, useTheme } from './src/context/ThemeContext';
 import { DialogProvider } from './src/context/DialogContext';
 import { statusBarStyleForDevice } from './src/hooks/useScreenStatusBar';
+import { AppState } from 'react-native';
+import { initInsights, flushActivity } from './src/services/activity';
 import { markOtaReady } from './src/services/otaUpdates';
 import { JAM_LINK_PREFIX } from './src/services/jamLinks';
 
@@ -250,6 +252,14 @@ export default function App() {
       PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS)
         .catch(() => { /* playback still works if the user declines */ });
     }
+  }, []);
+
+  useEffect(() => {
+    void initInsights();
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'background') void flushActivity();
+    });
+    return () => sub.remove();
   }, []);
 
   // An in-app update counts as good only once the app has drawn and stayed up.

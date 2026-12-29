@@ -1,3 +1,4 @@
+import { useInsights, setInsights } from '../services/activity';
 // SettingsSheet: a large heading, a search field that
 // filters rows, and inset grouped cards of rows with uppercase headers.
 import { haptic } from '../services/haptics';
@@ -118,6 +119,7 @@ export default function SettingsScreen({ navigation }: any) {
     const [ytUser, setYtUser] = useState<YouTubeUser | null>(null);
     const [ytBusy, setYtBusy] = useState(false);
     const [sheet, setSheet] = useState<null | 'wifi' | 'mobile' | 'download' | 'genres' | 'lyrics' | 'sources' | 'translation' | 'listenbrainz'>(null);
+    const insights = useInsights();
     const app = useAppSettings();
     const setApp = (patch: Partial<AppSettings>) => { void updateAppSettings(patch); };
     const [onWifi, setOnWifi] = useState(true);
@@ -371,6 +373,12 @@ export default function SettingsScreen({ navigation }: any) {
                 { key: 'replay', terms: 'replay stats top songs artists', node: <SettingsRow icon="stats-chart-outline" title="Replay" subtitle="Your top songs, artists and albums" onPress={() => navigation.navigate('Replay')} c={c} /> },
                 { key: 'export', terms: 'export backup data json', node: <SettingsRow icon="share-outline" title="Export data" subtitle="Settings and listening history, as one JSON file" onPress={runExport} c={c} /> },
                 { key: 'import', terms: 'import restore backup data json', node: <SettingsRow icon="download-outline" title="Import data" subtitle="Replaces the settings and history on this device" onPress={confirmImport} c={c} /> },
+            ],
+        },
+        {
+            header: 'Privacy',
+            rows: [
+                { key: 'insights', terms: 'privacy analytics insights notifications', node: <SwitchRow title="Share usage insights" subtitle="Share streamed song titles, app actions, device model, network type, approximate region and notification status with Pracandy and PostHog to time reminders, updates and offers. Uses a random ID. Turn off anytime to stop sharing." value={insights} onChange={v => void setInsights(v).catch(() => showDialog({ title: 'Could not save preference', message: 'Please try again.' }))} c={c} /> },
             ],
         },
         {

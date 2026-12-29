@@ -1,3 +1,4 @@
+import { activity } from '../services/activity';
 // FloatingBottomBar: a floating pill with a sliding,
 // stretching selection pill behind the tabs.
 import { haptic } from '../services/haptics';
@@ -92,6 +93,7 @@ export default function FloatingTabBar({ state, descriptors, navigation, light, 
                         const [on, off] = icons[route.name] ?? ['ellipse', 'ellipse-outline'];
                         const color = focused ? content : unselected;
                         const onPress = () => {
+                            activity('tab', { placement: route.name });
                             haptic('select');
                             const event = navigation.emit({ type: 'tabPress', target: route.key, canPreventDefault: true });
                             if (!focused && !event.defaultPrevented) navigation.navigate(route.name, route.params);

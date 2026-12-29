@@ -1,6 +1,7 @@
 import NetInfo from '@react-native-community/netinfo';
 import { appSettings, loadAppSettings, subscribeAppSettings } from '../store/appSettings';
 import { scrobbleIfHeard, sendNowPlaying } from '../services/listenbrainz';
+import { activity, trackActivity } from '../services/activity';
 import { playbackClock } from '../services/playbackClock';
 import React, { createContext, useContext, useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import { AppState, DeviceEventEmitter, NativeModules, StyleSheet } from 'react-native';
@@ -355,6 +356,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const recentIdsRef = useRef<number[]>([]);         // last ~40 played ids, to avoid repeats
     const repeatModeRef = useRef<'off' | 'one' | 'all'>('off');
     const shuffleRef = useRef(false);
+    const loggedPlay = useRef(-1);
     const playSessionRef = useRef(0);
     const advanceTokenRef = useRef(0);
     const midSongRetriesRef = useRef(0);
@@ -819,6 +821,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
     const togglePlayPause = useCallback(() => {
         const next = !desiredPlayingRef.current;
+        activity(next ? 'resume' : 'pause');
         if (!next) advanceTokenRef.current += 1;
         const track = currentTrackRef.current;
         if (next && !track) return;
@@ -908,6 +911,10 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         }
         // Only steady forward ticks count as listening; seeks and stalls do not.
         const delta = data.currentTime - lastProgressRef.current;
+        if (delta > 0 && delta <= 2.5 && desiredPlayingRef.current && loggedPlay.current !== playSessionRef.current && currentTrackRef.current) {
+            loggedPlay.current = playSessionRef.current;
+            trackActivity('track_play', currentTrackRef.current);
+        }
         if (delta > 0 && desiredPlayingRef.current) loadingRef.current = null;
         if (delta > 0 && delta <= 2.5) listenedMsRef.current += delta * 1000;
         lastProgressRef.current = data.currentTime;
@@ -1228,6 +1235,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }, [startTrack, syncQueue, syncUpNext, loadMoreUpNext, stopPlayback]);
 
     const playNext = useCallback((track?: Track) => {
+        activity('next');
         // Manual skip shouldn't hand control to the jam owner — that's only for natural
         // end-of-track. A track arg jumps straight to it; otherwise advance the queue.
         if (track) { autoQueueRef.current = []; syncUpNext(); startTrack(track, 0, true); return; }
@@ -1262,6 +1270,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     }, [startTrack, syncQueue, syncUpNext]);
 
     const playPrevious = useCallback(() => {
+        activity('previous');
         // Apple-Music behaviour: >4s in, first press restarts the current track; otherwise
         // pop the history stack. Restart when there's nothing to go back to.
         // Like BitChord: more than 10 seconds in, Previous restarts the song.
@@ -1424,6 +1433,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
         // ExoPlayer reports "not playing" at the end of a song; that is not the
         // listener pausing, so it must not stop the background keep-alive.
         endedRef.current = true;
+        if (currentTrackRef.current) trackActivity('track_end', currentTrackRef.current);
         lastTransportIntentAtRef.current = Date.now();
         // Jam (or any registered owner) gets first say on what happens at track end.
         if (onTrackEndRef.current) {

@@ -1,9 +1,11 @@
+import { activity } from '../services/activity';
 // ExploreScreen + MoodGenrePlaylistsScreen, fed by YouTube
 // Music's "Moods & genres" catalogue.
 import React, { useCallback, useEffect, useState } from 'react';
 import { FlatList, Image, RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View, useWindowDimensions } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Ionicons from 'react-native-vector-icons/Ionicons';
+import { ExplorePromo, usePromos, type Promo } from '../components/ProductPromos';
 import Button from '../components/Button';
 import { useTheme } from '../context/ThemeContext';
 import SkeletonPulse from '../components/SkeletonPulse';
@@ -60,8 +62,15 @@ export default function ExploreScreen({ navigation }: any) {
     const columns = Math.min(6, Math.max(2, Math.floor((width - PAGE_GUTTER * 2 + MOOD_SPACING) / (220 + MOOD_SPACING))));
     const cardWidth = (width - PAGE_GUTTER * 2 - MOOD_SPACING * (columns - 1)) / columns;
     const [refreshing, setRefreshing] = useState(false);
+    const promos = usePromos();
     const [moods, setMoods] = useState<MoodGenre[]>([]);
     const [failed, setFailed] = useState(false);
+
+    const tiles = React.useMemo<(MoodGenre | Promo)[]>(() => {
+        const slot = columns * 3 - 1;
+        if (!promos || moods.length <= slot) return moods;
+        return [...moods.slice(0, slot), promos[3], ...moods.slice(slot)];
+    }, [columns, moods, promos]);
 
     const load = useCallback(() => moodsAndGenres()
         .then(list => { setMoods(list); setFailed(false); })
@@ -79,13 +88,15 @@ export default function ExploreScreen({ navigation }: any) {
             {/* A list, so only the moods near the screen are drawn and fetch their artwork. */}
             <FlatList
                 key={columns}
-                data={moods}
+                data={tiles}
                 numColumns={columns}
-                keyExtractor={item => item.params}
-                renderItem={({ item }) => (
+                keyExtractor={item => 'cta' in item ? 'promo-' + item.id : item.params}
+                renderItem={({ item }) => 'cta' in item ? (
+                    <ExplorePromo item={item} width={cardWidth} height={cardWidth / MOOD_CARD_ASPECT} />
+                ) : (
                     <TouchableOpacity
                         activeOpacity={0.85}
-                        onPress={() => navigation.navigate('MoodGenre', { mood: item })}
+                        onPress={() => { activity('explore_mood'); navigation.navigate('MoodGenre', { mood: item }); }}
                         accessibilityRole="button"
                         accessibilityLabel={item.title}
                     >

@@ -1,5 +1,7 @@
+import { activity } from '../services/activity';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Image, RefreshControl, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { PromoCard, PromoBanner, usePromos, type Promo } from '../components/ProductPromos';
 import LinearGradient from 'react-native-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import Animated, { FadeIn } from 'react-native-reanimated';
@@ -31,6 +33,8 @@ const SHELF_ITEMS = 16;
 const HOME_CACHE_KEY = 'groovix:home-cache-v1';
 const MIN_SHELF_ITEMS = 4;
 const SHELF_GAP = 14;
+
+type HomeCard = Track | Album | Promo;
 
 function uniqueTracks(tracks: Track[]): Track[] {
     const seen = new Set<number>();
@@ -67,9 +71,9 @@ function CardSeparator() {
 
 /** Memoized with its cards, so scrolling Home never redraws rows that did not change. */
 const CardRow = React.memo(function CardRow({ items, cardWidth, renderCard, currentId }: {
-    items: (Track | Album)[];
+    items: HomeCard[];
     cardWidth: number;
-    renderCard: (item: Track | Album, currentId?: number) => React.ReactElement;
+    renderCard: (item: HomeCard, currentId?: number) => React.ReactElement;
     currentId?: number;
 }) {
     const batchSize = cardWidth > SHELF_CARD_WIDTH ? 2 : 3;
@@ -274,8 +278,22 @@ export default function HomeScreen({ navigation }: any) {
 
     const isCurrent = (track: Track) => currentTrack?.id === track.id;
     const heroShelf = shelves.find(shelf => shelf.tracks);
-    const heroTracks = useMemo(() => heroShelf?.tracks?.slice(0, 10) ?? NO_ITEMS, [heroShelf]);
-    const rest = useMemo(() => shelves.filter(shelf => shelf !== heroShelf), [shelves, heroShelf]);
+    const promos = usePromos();
+    const heroTracks = useMemo(() => {
+        const tracks: HomeCard[] = heroShelf?.tracks?.slice(0, 10) ?? [];
+        if (promos && tracks.length >= 5) tracks.splice(3, 0, promos[0]);
+        return tracks;
+    }, [heroShelf, promos]);
+    // Never put an ad into the music cache, queue or playback history.
+    const rest = useMemo(() => {
+        const rows = shelves.filter(shelf => shelf !== heroShelf);
+        const albumIndex = rows.findIndex((row, index) => index !== 1 && index !== 5 && row.albums && row.albums.length >= 4);
+        return rows.map((shelf, index) => {
+            const items: HomeCard[] = shelf.tracks ?? shelf.albums ?? NO_ITEMS;
+            return { ...shelf, items: promos && index === albumIndex
+                ? [...items.slice(0, 2), promos[1], ...items.slice(2)] : items };
+        });
+    }, [shelves, heroShelf, promos]);
 
     const recentColumns = useMemo(() => {
         const columns: Track[][] = [];
@@ -296,6 +314,7 @@ export default function HomeScreen({ navigation }: any) {
     const handlers = useRef({ playTrack, songMenu, navigation });
     handlers.current = { playTrack, songMenu, navigation };
     const openCard = useCallback((item: Track | Album) => {
+        activity('album' in item ? 'home_track' : 'home_album');
         const { playTrack: play, navigation: nav } = handlers.current;
         if ('album' in item) { play(item); return; }
         const album = item as Album & { ytBrowseId?: string };
@@ -308,22 +327,36 @@ export default function HomeScreen({ navigation }: any) {
         if ('album' in item) menu({ kind: 'track', track: item }, nav);
         else menu({ kind: 'album', album: item as Album }, nav);
     }, []);
-    const renderCard = useCallback((item: Track | Album, currentId?: number) => (
+    const renderCard = useCallback((item: HomeCard, currentId?: number) => (
+        'cta' in item ? <PromoCard item={item} c={c} /> :
         <ShelfCard item={item} current={'album' in item && item.id === currentId} onPress={openCard} onLongPress={openMenu} c={c} />
     ), [openCard, openMenu, c]);
-    const renderHeroCard = useCallback((item: Track | Album, currentId?: number) => (
+    const renderHeroCard = useCallback((item: HomeCard, currentId?: number) => (
+        'cta' in item ? <PromoCard item={item} c={c} heroWidth={heroWidth} /> :
         <HeroCard track={item as Track} width={heroWidth} current={item.id === currentId} onPress={openCard} onLongPress={openMenu} c={c} />
     ), [openCard, openMenu, c, heroWidth]);
 
+    const renderProduct = useCallback((item: HomeCard) => (
+        'cta' in item ? <PromoCard item={item} c={c} placement="products" /> : <View />
+    ), [c]);
     const shownShelves = useRef(new Set<string>());
-    const renderShelf = ({ item }: { item: Shelf }) => {
+    const renderShelf = ({ item, index }: { item: typeof rest[number]; index: number }) => {
         const fresh = !shownShelves.current.has(item.key) && !appSettings().reduceAnimation;
         shownShelves.current.add(item.key);
         return (
+            <>
             <Animated.View entering={fresh ? FadeIn.duration(280) : undefined} style={styles.shelf}>
                 {renderSectionHeader(item.title)}
-                <CardRow items={item.tracks ?? item.albums ?? NO_ITEMS} cardWidth={SHELF_CARD_WIDTH} renderCard={renderCard} currentId={item.tracks ? currentTrack?.id : undefined} />
+                <CardRow items={item.items} cardWidth={SHELF_CARD_WIDTH} renderCard={renderCard} currentId={item.tracks ? currentTrack?.id : undefined} />
             </Animated.View>
+            {promos && index === 1 && <PromoBanner item={promos[2]} />}
+            {promos && index === 5 && (
+                <View style={styles.shelf}>
+                    {renderSectionHeader('Products you might like')}
+                    <CardRow items={promos.slice(4)} cardWidth={SHELF_CARD_WIDTH} renderCard={renderProduct} />
+                </View>
+            )}
+            </>
         );
     };
 

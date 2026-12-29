@@ -1,3 +1,4 @@
+import { activity } from '../services/activity';
 import { appendSearchRows, searchWithPlaybackFallback, searchYouTube, type SearchPage } from '../services/search';
 import Button from '../components/Button';
 import { matchesSearch, searchTrackScore } from '../services/searchRanking';
@@ -392,6 +393,7 @@ export default function TrackListScreen() {
     }, []));
     const songMenu = useSongMenu();
     const playFromSearch = (track: Track) => {
+        activity('search_play');
         playTrack(track);
         addSearchHistory(track).then(setRecentSearches).catch(() => {});
     };
