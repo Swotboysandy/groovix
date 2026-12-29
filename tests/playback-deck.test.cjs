@@ -7,14 +7,20 @@ const fs = require('node:fs');
 const raw = fs.readFileSync(require.resolve('../src/components/PlaybackDeck.tsx'), 'utf8');
 const js = ts.transpileModule(raw, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.React, esModuleInterop: true, target: ts.ScriptTarget.ES2022 } }).outputText;
 const out = {};
-new Function('require', 'exports', js)(key => key === 'react' ? React : 'Video', out);
+const listeners = new Set();
+const AppState = {
+    currentState: 'active',
+    addEventListener(_, fn) { listeners.add(fn); return { remove: () => listeners.delete(fn) }; },
+    change(state) { this.currentState = state; act(() => listeners.forEach(fn => fn(state))); },
+};
+new Function('require', 'exports', js)(key => key === 'react' ? React : key === 'react-native' ? { AppState } : 'Video', out);
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 function harness() {
     const volumes = [], pauses = [], loads = [], ends = [];
     let tree;
     const a = { uri: 'a' }, b = { uri: 'b', bufferConfig: { maxBufferMs: 15000 } };
-    const props = { source: a, standby: b, waiting: false, smooth: true, volume: 0.6,
+    const props = { source: a, standby: b, waiting: false, smooth: true, paused: false, volume: 0.6,
         onLoad: event => loads.push(event.duration), onEnd: () => ends.push(true) };
     const render = changes => act(() => {
         Object.assign(props, changes);
@@ -26,8 +32,43 @@ function harness() {
     });
     render({});
     const videos = () => tree.root.findAllByType('Video').map(node => node.props);
-    return { render, videos, volumes, pauses, loads, ends, a, b, close: () => act(() => tree.unmount()) };
+    return { render, videos, volumes, pauses, loads, ends, a, b, primary: () => tree.root.findAllByType('Video')[0], close: () => act(() => tree.unmount()) };
 }
+
+test('screen off advances consecutive songs on the same native view without a standby load or fade timer', () => {
+    const h = harness();
+    try {
+        const initial = h.primary();
+        AppState.change('background');
+        assert.equal(h.videos().length, 1);
+        for (const uri of ['b','c','d']) {
+            act(() => h.videos()[0].onEnd());
+            h.render({ waiting: true, paused: true, standby: undefined });
+            h.render({ waiting: false, paused: false, source: { uri } });
+            assert.equal(h.primary(), initial);
+            assert.equal(h.videos()[0].source.uri, uri);
+            assert.equal(h.videos()[0].paused, false);
+            act(() => h.videos()[0].onLoad({ duration: 120 }));
+        }
+        AppState.change('active');
+        assert.equal(h.primary(), initial);
+        assert.equal(h.videos()[0].source.uri, 'd');
+        assert.equal(h.loads.length, 3);
+        assert.deepEqual(h.pauses, []);
+    } finally { h.close(); AppState.change('active'); }
+});
+
+test('locking during a fade promotes the requested song immediately', () => {
+    const h = harness();
+    try {
+        act(() => h.videos()[1].onLoad({ duration: 90 }));
+        h.render({ source: h.b });
+        AppState.change('background');
+        assert.equal(h.videos().length, 1);
+        assert.equal(h.videos()[0].source.uri, 'b');
+        assert.equal(h.videos()[0].paused, false);
+    } finally { h.close(); AppState.change('active'); }
+});
 
 test('standby stays silent until ready, then fades and promotes without reloading the queued source', async () => {
     const h = harness();

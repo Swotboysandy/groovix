@@ -1,7 +1,5 @@
-import React, { useMemo, useSyncExternalStore } from 'react';
-import { Image, Linking, Pressable, StyleSheet, Text, View } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import Ionicons from 'react-native-vector-icons/Ionicons';
+import React, { useMemo } from 'react';
+import { Image, Linking, StyleSheet, Text, View } from 'react-native';
 import TouchableScale from './TouchableScale';
 import { useAppDialog } from '../context/DialogContext';
 import { GX_TYPE, PAGE_GUTTER, SHELF_CARD_WIDTH, type GXColors } from '../theme/groovix';
@@ -20,35 +18,11 @@ const PROMOS = [
 ];
 export type Promo = typeof PROMOS[number];
 
-const key = 'groovix:promo-snooze';
 const day = 86400000;
-let until: number | undefined;
-let loading = false;
-const listeners = new Set<() => void>();
-function notify() { listeners.forEach(fn => fn()); }
-function subscribe(fn: () => void) {
-    listeners.add(fn);
-    if (!loading) {
-        loading = true;
-        AsyncStorage.getItem(key).catch(() => null).then(raw => {
-            until ??= Number(raw) || 0;
-            notify();
-        });
-    }
-    return () => { listeners.delete(fn); };
-}
-function dismiss() {
-    until = Date.now() + day;
-    notify();
-    void AsyncStorage.setItem(key, String(until)).catch(() => {});
-    activity('promo_hide');
-}
 
 export function usePromos() {
-    const hiddenUntil = useSyncExternalStore(subscribe, () => until);
     const today = Math.floor(Date.now() / day);
     return useMemo(() => {
-        if (hiddenUntil === undefined || hiddenUntil > Date.now()) return null;
         const rotation = [...PROMOS.slice(today % PROMOS.length), ...PROMOS.slice(0, today % PROMOS.length)];
         const brands = new Set<string>();
         return rotation.filter(({ brand }) => {
@@ -56,7 +30,7 @@ export function usePromos() {
             brands.add(brand);
             return true;
         });
-    }, [today, hiddenUntil]);
+    }, [today]);
 }
 
 function useLink(item: Promo, placement: string) {
@@ -64,11 +38,6 @@ function useLink(item: Promo, placement: string) {
     return {
         accessibilityRole: 'link' as const,
         accessibilityLabel: ['Ad', item.title, item.cta].join(', '),
-        accessibilityHint: 'Long press to hide promotions for a day',
-        onLongPress: () => showDialog({
-            title: 'Hide promotions for 24 hours?',
-            actions: [{ text: 'Cancel' }, { text: 'Hide', onPress: dismiss, tone: 'primary' }],
-        }),
         onPress: () => {
             activity('promo_open', { product: item.id, placement });
             Linking.openURL(item.url).catch(() => showDialog({ title: 'Couldn’t open website' }));
@@ -104,9 +73,6 @@ export const PromoBanner = React.memo(function PromoBanner({ item, placement = '
                     <Text style={[GX_TYPE.labelMedium, styles.action]}>{item.cta} ↗</Text>
                 </View>
             </TouchableScale>
-            <Pressable accessibilityRole="button" accessibilityLabel="Hide promotions for 24 hours" onPress={dismiss} style={styles.close}>
-                <Ionicons name="close" size={19} color="#FFFFFF" />
-            </Pressable>
         </View>
     );
 });
@@ -125,13 +91,12 @@ export function ExplorePromo({ item, width, height }: { item: Promo; width: numb
 const styles = StyleSheet.create({
     banner: { marginHorizontal: PAGE_GUTTER, marginBottom: 26, flexDirection: 'row', borderRadius: 18 },
     searchBanner: { marginVertical: 12 },
-    content: { flex: 1, flexDirection: 'row', alignItems: 'center', padding: 12, paddingRight: 0, gap: 12 },
+    content: { flex: 1, flexDirection: 'row', alignItems: 'center', padding: 12, gap: 12 },
     cover: { width: 86, height: 86, borderRadius: 12 },
     copy: { flex: 1, gap: 4 },
     white: { color: '#FFFFFF' },
     dim: { color: '#FFFFFFCC' },
     action: { color: '#FFFFFF', marginTop: 3 },
-    close: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
     tile: { justifyContent: 'flex-end', padding: 12, borderRadius: 18, overflow: 'hidden' },
     tileArt: { position: 'absolute', right: 0, top: 0, opacity: 0.23 },
 });

@@ -1,4 +1,5 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { AppState } from 'react-native';
 import Video, { type VideoRef } from 'react-native-video';
 
 type Props = React.ComponentProps<typeof Video>;
@@ -17,7 +18,20 @@ type DeckProps = Omit<Props, 'source'> & {
 const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
     { source, standby, waiting, smooth, expectedDuration, ...props }, ref,
 ) {
-    const [active, setActive] = useState(source);
+    const [deck, setDeck] = useState({ source, key: 0 });
+    const [hidden, setHidden] = useState(AppState.currentState !== 'active');
+    useEffect(() => {
+        const sub = AppState.addEventListener('change', state => setHidden(state !== 'active'));
+        setHidden(AppState.currentState !== 'active');
+        return () => sub.remove();
+    }, []);
+    // In the background, keep the already running native player and media session.
+    // A paused standby or a JS fade timer may not wake up until the next screen frame.
+    const background = hidden || AppState.currentState !== 'active';
+    const active = background && !waiting ? source : deck.source;
+    useLayoutEffect(() => {
+        if (background && active.uri !== deck.source.uri) setDeck({ source: active, key: deck.key });
+    }, [background, active, deck]);
     const [loaded, setLoaded] = useState<{ uri: string; data: Loaded }>();
     const [failed, setFailed] = useState<string>();
     const [ended, setEnded] = useState<string>();
@@ -29,7 +43,7 @@ const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
     if (!waiting && !switching) queued.current = standby;
     // Keep the exact prepared source, including its buffer configuration.
     // Changing it here makes ExoPlayer discard the buffered audio.
-    const target = switching && queued.current?.uri !== source.uri ? source : queued.current;
+    const target = background ? undefined : switching && queued.current?.uri !== source.uri ? source : queued.current;
     const candidate = target && target.uri !== active.uri && (switching || target.uri !== failed) ? target : undefined;
     const ready = loaded && loaded.uri === candidate?.uri ? loaded.data : undefined;
     const wasPlaying = useRef(false);
@@ -37,6 +51,9 @@ const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
     const canFade = smooth && wasPlaying.current && ended !== active.uri && (waiting || !props.paused);
     const promoted = useRef<Loaded | undefined>(undefined);
     const level = props.volume ?? 1;
+    useLayoutEffect(() => {
+        if (background) players.current.get(active.uri)?.setVolume(level);
+    }, [background, active.uri, level]);
     const remaining = useRef(Infinity);
     const autoStarted = useRef(false);
     useImperativeHandle(ref, () => players.current.get(active.uri)!, [active.uri]);
@@ -70,14 +87,14 @@ const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
             }
             out?.pause();
             promoted.current = ready;
-            setActive(candidate);
+            setDeck({ source: candidate, key: 1 - deck.key });
         };
         fade();
         return () => {
             if (timer !== undefined) clearTimeout(timer);
             if (players.current.get(active.uri) === out) out?.setVolume(level);
         };
-    }, [active.uri, switching, ready, candidate, level, canFade]);
+    }, [active.uri, switching, ready, candidate, level, canFade, deck.key]);
 
     return <>{[active, candidate].map(item => {
         if (!item) return null;
@@ -85,7 +102,7 @@ const PlaybackDeck = forwardRef<VideoRef, DeckProps>(function PlaybackDeck(
         const outgoing = primary && (waiting || switching);
         const foreground = primary && !outgoing;
         return <Video
-            key={item.uri}
+            key={primary ? deck.key : 1 - deck.key}
             ref={node => {
                 if (node) players.current.set(item.uri, node);
                 else players.current.delete(item.uri);

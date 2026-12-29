@@ -7,7 +7,7 @@ import type { Track } from '../types';
 const KEY = 'groovix:insights:v1';
 type Action = 'app_open' | 'track_play' | 'track_end' | 'pause' | 'resume' | 'next' | 'previous' |
     'home_track' | 'home_album' | 'explore_mood' | 'search_play' | 'tab' | 'jam_join' |
-    'jam_create' | 'jam_add' | 'promo_open' | 'promo_hide';
+    'jam_create' | 'jam_add' | 'promo_open';
 type Details = { product?: string; placement?: string; track?: string; artist?: string; source?: string };
 type Event = Details & { name: Action; ts: number; hour: number; network: string };
 const listeners = new Set<() => void>();

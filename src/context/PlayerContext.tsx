@@ -285,7 +285,7 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const [duration, setDuration] = useState(0);
     const [volume, setVolumeState] = useState(0.7);
     const [quality, setQualityState] = useState<StreamQuality>('LOSSLESS');
-    const [streamUrl, setStreamUrl] = useState<string | null>(null);
+    const [streamUrl, updateStreamUrl] = useState<string | null>(null);
     const [verifiedFormat, setVerifiedFormat] = useState<VerifiedFormat | null>(null);
     const [lucidaProgress, setLucidaProgress] = useState<{ bytesWritten: number; totalBytes: number | null; startedAt: number } | null>(null);
     const [usingFallback, setUsingFallback] = useState(false);
@@ -339,6 +339,23 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
     const streamReloadGuardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastTransportIntentAtRef = useRef(0);
     const onTrackEndRef = useRef<(() => boolean) | null>(null);
+    const setStreamUrl = useCallback((url: string | null) => {
+        updateStreamUrl(url);
+        // Send the command directly to the existing Android player even if Fabric
+        // has deferred the next render. Never bypass the initial Jam seek.
+        const player = videoRef.current;
+        const track = currentTrackRef.current;
+        if (!url || !track || !player || AppState?.currentState !== 'background'
+            || !desiredPlayingRef.current || livePositionRef.current || pendingSeekRef.current) return;
+        try {
+            player.setSource({
+                uri: url,
+                ...(/\.mpd(?:[?#]|$)/i.test(url) ? { type: 'mpd' as const } : {}),
+                metadata: coverMetadata(track),
+            });
+            player.resume();
+        } catch { /* The normal source prop still applies if the view was detached. */ }
+    }, []);
     const lucidaPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const lucidaFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lucidaBytesRef = useRef(0);

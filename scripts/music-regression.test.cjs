@@ -63,7 +63,7 @@ function storage() {
 
 // Minimal deterministic hook harness for queue/session logic. Native rendering
 // remains a device check; effects are deliberately not auto-started here.
-function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => []) {
+function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => [], AppState = undefined) {
     const slots = [];
     let cursor = 0;
     let writes = 0;
@@ -86,7 +86,7 @@ function playerHarness(apiOverrides = {}, fsOverrides = {}, radio = async () => 
     };
     const api = { getCoverUrl: () => 'https://image.example/cover.jpg', getTrackStreamData: async () => ({ url: 'https://stream.example/song.mp3', isDash: false }), getFreeFallbackStream: async () => null, ...apiOverrides };
     const load = loader({
-        react, 'react-native': { StyleSheet: { create: styles => styles }, NativeModules: {}, DeviceEventEmitter: { emit: () => {} } }, 'react-native-video': 'Video', '../components/PlaybackDeck': 'Video',
+        react, 'react-native': { AppState, StyleSheet: { create: styles => styles }, NativeModules: {}, DeviceEventEmitter: { emit: () => {} } }, 'react-native-video': 'Video', '../components/PlaybackDeck': 'Video',
         'react-native-fs': { CachesDirectoryPath: '/cache', exists: async () => false, ...fsOverrides },
         '../api': { API: api },
         '../store/preferences': { getPrefs: async () => null, savePrefs: async () => {}, ARTIST_LIST: [] },
@@ -595,9 +595,9 @@ function searchScreenHarness(searchMusic, usePromos = () => null) {
 }
 const emptySearch = () => ({ tracks: [], albums: [], artists: [], playlists: [], continuation: null });
 
-test('Search inserts one dismissible poster after five results without replacing albums', async () => {
+test('Search inserts one poster after five results without replacing albums', async () => {
     const albums = Array.from({ length: 9 }, (_, id) => ({ id, title: 'Record ' + id }));
-    let promos = Array.from({ length: 7 }, (_, id) => ({ id }));
+    const promos = Array.from({ length: 7 }, (_, id) => ({ id }));
     const h = searchScreenHarness(async () => ({ ...emptySearch(), albums }), () => promos);
     const nodes = () => h.nodes(h.render());
     nodes().find(n => n.type === 'TextInput').props.onChangeText('records');
@@ -610,8 +610,7 @@ test('Search inserts one dismissible poster after five results without replacing
     const titles = results.filter(n => n.type === 'Text' && /^Record /.test(h.text(n)));
     assert.equal(titles.length, albums.length);
     assert.equal(titles.filter(n => results.indexOf(n) < results.indexOf(posters[0])).length, 5);
-    promos = null;
-    assert.ok(!nodes().some(n => n.type === 'PromoBanner'));
+    assert.equal(nodes().filter(n => n.type === 'PromoBanner').length, 1);
 });
 
 test('real search-screen tabs request their own BitChord filter instead of filtering the Songs page', async () => {
@@ -873,6 +872,22 @@ test('pausing during a YouTube recording lookup survives its completion', async 
     const { player } = h.render();
     assert.equal(player.currentTrack.id, 42);
     assert.equal(player.isPlaying, false);
+});
+
+test('screen-off queue sends the next source and play directly without waiting for another render', async () => {
+    const state = { currentState: 'active' };
+    const h = playerHarness({}, {}, async () => [], state);
+    h.render().player.playPlaylist([1, 2].map(id => ({ ...track(id), localPath: '/audio/' + id + '.mp3' })));
+    const video = h.render().video;
+    const commands = [];
+    video.props.ref.current = { setSource: s => commands.push(s.uri), resume: () => commands.push('play') };
+    video.props.onLoad({ duration: 240 });
+    const playing = h.render().video;
+    commands.length = 0;
+    state.currentState = 'background';
+    playing.props.onProgress({ currentTime: 240 });
+    await playing.props.onEnd();
+    assert.deepEqual(commands, ['file:///audio/2.mp3', 'play']);
 });
 
 test('Play after a finished station reloads the song from the beginning', async () => {
